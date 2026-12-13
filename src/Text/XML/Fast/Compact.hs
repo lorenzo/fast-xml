@@ -68,10 +68,12 @@ import Data.Primitive.PrimArray
 import Foreign.ForeignPtr (withForeignPtr)
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
 import Foreign.Ptr (minusPtr, nullPtr)
+import GHC.Exts (Int (I#), int2Addr#)
 import FlatParse.Stateful
   (ParserST, Result (..), ask, eof, liftST, local, runParserST, (<|>))
 
 import Text.XML.Fast.Internal.Encoding (toUtf8)
+import Text.XML.Fast.Internal.Prim (matchEndName)
 import Text.XML.Fast.Internal.Lexer hiding (name, prolog)
 import qualified Text.XML.Fast.Internal.Lexer as L
 import Text.XML.Fast.Types hiding (Document (..), Node (..))
@@ -173,15 +175,24 @@ startElement b parent = do
       liftST (openElement b n as parent)
 {-# INLINE startElement #-}
 
--- | After @</@: the end tag of the open element @i@.
+-- | After @</@: the end tag of the open element @i@. A name stored as a
+-- slice of the input is compared in place; anything else (a mismatch, or a
+-- name from decoded entity text) goes through 'endTag', which also produces
+-- the error message.
 endName :: Builder s -> Int -> PS s ()
 endName b i = do
-  n <- liftST do
-    arr <- readMutVar (bNodes b)
-    off <- readPrimArray arr (i + 1)
-    len <- readPrimArray arr (i + 2)
-    stored b off len
-  endTag n
+  off <- liftST (readMutVar (bNodes b) >>= \arr -> readPrimArray arr (i + 1))
+  len <- liftST (readMutVar (bNodes b) >>= \arr -> readPrimArray arr (i + 2))
+  if off < 0 then slow off len else do
+    let !(I# a) = bBase b + off
+        !(I# l) = len
+    ok <- matchEndName (int2Addr# a) l
+    if ok then endTagTail else slow off len
+  where
+    slow off len = do
+      n <- liftST (stored b off len)
+      endTag n
+{-# INLINE endName #-}
 
 -- | Same structure as the content loop of "Text.XML.Fast.Parser", writing
 -- records instead of building nodes. Character data is appended to the
@@ -473,26 +484,29 @@ checkAttrs b i = do
   r <- liftST do
     arr <- readMutVar (bNodes b)
     k <- readPrimArray arr (i + 3)
-    let nameAt a = do
-          off <- readPrimArray arr (i + 5 + 4 * a)
-          len <- readPrimArray arr (i + 6 + 4 * a)
-          pure (off, len)
     if k < 2 then pure Nothing
       else if k <= 12
         then do
           -- the first attribute that has a later duplicate
-          let outer a | a >= k - 1 = pure Nothing
-                      | otherwise = do
-                          x <- nameAt a
-                          let inner c | c >= k = outer (a + 1)
-                                      | otherwise = do
-                                          y <- nameAt c
-                                          same <- sameStored b x y
-                                          if same then Just <$> uncurry (stored b) x else inner (c + 1)
-                          inner (a + 1)
+          let outer a
+                | a >= k - 1 = pure Nothing
+                | otherwise = do
+                    !o1 <- readPrimArray arr (i + 5 + 4 * a)
+                    !l1 <- readPrimArray arr (i + 6 + 4 * a)
+                    let inner c
+                          | c >= k = outer (a + 1)
+                          | otherwise = do
+                              !o2 <- readPrimArray arr (i + 5 + 4 * c)
+                              !l2 <- readPrimArray arr (i + 6 + 4 * c)
+                              same <- if l1 /= l2 then pure False else sameBytes b o1 o2 l1
+                              if same then Just <$> stored b o1 l1 else inner (c + 1)
+                    inner (a + 1)
           outer 0
         else do
-          ns <- mapM (\a -> nameAt a >>= uncurry (stored b)) [0 .. k - 1]
+          ns <- mapM (\a -> do
+                        o <- readPrimArray arr (i + 5 + 4 * a)
+                        l <- readPrimArray arr (i + 6 + 4 * a)
+                        stored b o l) [0 .. k - 1]
           pure (firstRepeat ns)
   case r of
     Nothing -> pure ()
@@ -512,12 +526,11 @@ byteAt b off j
       readByteArray side (negate off - 1 + j)
 {-# INLINE byteAt #-}
 
-sameStored :: Builder s -> (Int, Int) -> (Int, Int) -> ST s Bool
-sameStored b (o1, l1) (o2, l2)
-  | l1 /= l2 = pure False
-  | otherwise = go 0
+-- | Whether two stored strings of length @len@ are equal.
+sameBytes :: Builder s -> Int -> Int -> Int -> ST s Bool
+sameBytes b o1 o2 len = go 0
   where
-    go j | j >= l1 = pure True
+    go j | j >= len = pure True
          | otherwise = do
              x <- byteAt b o1 j
              y <- byteAt b o2 j

@@ -284,6 +284,8 @@ compact = testGroup "compact DOM"
       , "<!DOCTYPE a [<!ENTITY f '<c>&#38;</c>'><!ENTITY e '<b>&f;&f;</b>'>]><a>&e;</a>" ]
   , testCase "nesting and end tags" $ mapM_ sameAsDom
       [ "<a><b><c></c><d/></b><e></e></a>", "<a><b></c></a>", "<a><b></a>", "<a><b>", "<a></a ><b/>"
+      , "<r><ab></a></r>", "<r><a></ab></r>", "<r><a></a", "<r><a></", "<r><a></a\t\n></r>"
+      , "<r><a></a/></r>", "<r><\195\169l>x</\195\169l></r>", "<r><\195\169l></\195\169></r>"
       , B.concat (replicate 2000 "<d>") <> B.concat (replicate 2000 "</d>") ]
   , testCase "very deep nesting does not recurse" $ do
       let n = 200000

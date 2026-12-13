@@ -43,6 +43,7 @@ module Text.XML.Fast.Internal.Lexer
   , startTagWith
   , wasEmptyTag
   , endTag
+  , endTagTail
   , Markup (..)
   , markupKind
     -- * Prolog
@@ -652,6 +653,13 @@ collapseSpaces :: B.ByteString -> B.ByteString
 collapseSpaces v
   | not (B.isPrefixOf " " v) && not (B.isSuffixOf " " v) && not (B.isInfixOf "  " v) = v
   | otherwise = B.intercalate " " (filter (not . B.null) (B.split 0x20 v))
+
+-- | The rest of an end tag after its name: optional whitespace and @>@.
+endTagTail :: P ()
+endTagTail = do
+  skipSpaces
+  expect $(char '>') "'>' at end of end tag"
+{-# INLINE endTagTail #-}
 
 -- | After @</@: the end tag matching the given element name.
 endTag :: B.ByteString -> P ()

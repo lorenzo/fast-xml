@@ -9,6 +9,7 @@ module Text.XML.Fast.Internal.Prim
   , skipCharData
   , peekByte
   , peekByteAt
+  , matchEndName
   , skipUnsafe
   , skipNameChars
   , isNameStartCode
@@ -90,22 +91,48 @@ skipCharData = ParserT \_fp !_r eob s0 n st ->
 
 -- | The current byte, or @-1@ at end of input. Does not consume.
 peekByte :: ParserT st r e Int
-peekByte = ParserT \_fp !_r eob s n st -> case eqAddr# s eob of
-  1# -> OK# st (-1) s n
-  -- the read is forced with a case: GHC will not speculate a memory read, so
-  -- writing it inside the result would allocate a thunk
-  _  -> case indexWord8OffAddr# s 0# of
-    w -> OK# st (I# (word2Int# (word8ToWord# w))) s n
+-- One result constructor, with the byte computed as an unboxed value: with
+-- two (end of input / byte), GHC turns the continuation into a join point
+-- that receives the result boxed, allocating an 'I#' per peek.
+peekByte = ParserT \_fp !_r eob s n st ->
+  let !c = case eqAddr# s eob of
+        1# -> -1#
+        _  -> word2Int# (word8ToWord# (indexWord8OffAddr# s 0#))
+  in OK# st (I# c) s n
 {-# INLINE peekByte #-}
 
 -- | The byte at the given offset from the current position, or @-1@ if that
 -- is past the end of input.
 peekByteAt :: Int -> ParserT st r e Int
-peekByteAt (I# i) = ParserT \_fp !_r eob s n st -> case i <# minusAddr# eob s of
-  1# -> case indexWord8OffAddr# s i of
-    w -> OK# st (I# (word2Int# (word8ToWord# w))) s n
-  _  -> OK# st (-1) s n
+peekByteAt (I# i) = ParserT \_fp !_r eob s n st ->
+  let !c = case i <# minusAddr# eob s of
+        1# -> word2Int# (word8ToWord# (indexWord8OffAddr# s i))
+        _  -> -1#
+  in OK# st (I# c) s n
 {-# INLINE peekByteAt #-}
+
+-- | At the name of an end tag: if the next @len@ bytes equal the @len@ bytes
+-- at @a@ and are followed by @>@ or whitespace, consume them and return
+-- 'True'; otherwise consume nothing and return 'False'.
+matchEndName :: Addr# -> Int# -> ParserT st r e Bool
+matchEndName a len = ParserT \_fp !_r eob s n st ->
+  case len <# minusAddr# eob s of
+    1# ->
+      let same i = case i >=# len of
+            1# -> case indexWord8OffAddr# s len of
+              w -> case word8ToWord# w of
+                62## -> True
+                32## -> True
+                10## -> True
+                9##  -> True
+                13## -> True
+                _    -> False
+            _ -> case eqWord8# (indexWord8OffAddr# s i) (indexWord8OffAddr# a i) of
+              1# -> same (i +# 1#)
+              _  -> False
+      in if same 0# then OK# st True (plusAddr# s len) n else OK# st False s n
+    _ -> OK# st False s n
+{-# INLINE matchEndName #-}
 
 -- | Skip bytes without a bounds check. Only use after 'peekByte' /
 -- 'peekByteAt' established that they exist.
