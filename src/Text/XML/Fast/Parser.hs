@@ -100,25 +100,23 @@ content inEnt chunks0 = go chunks0
               rest <- go []
               pure (emit (NodeInstruction i : rest))
         0x26 -> reference >>= \case
-          RefChar bs -> go (bs : chunks')
-          RefEntity n -> case predefined n of
-            Just bs -> go (bs : chunks')
-            Nothing -> do
-              (txt, simple) <- lookupGeneral n
-              if simple
-                then countExpansion (B.length txt) >> go (txt : chunks')
-                else do
-                  nodes <- withEntityText n txt (content True [])
-                  -- merge text at either edge of the expansion with the
-                  -- surrounding character data
-                  let (chunks1, mid) = case nodes of
-                        NodeText x : r -> (x : chunks', r)
-                        _ -> (chunks', nodes)
-                  case unsnocText mid of
-                    Nothing -> go chunks1
-                    Just (mid', trailing) -> do
-                      rest <- go (maybe [] pure trailing)
-                      pure (textNode chunks1 (mid' ++ rest))
+          RefCode code -> go (encodeChar code : chunks')
+          RefEntity n -> do
+            (txt, simple) <- lookupGeneral n
+            if simple
+              then countExpansion (B.length txt) >> go (txt : chunks')
+              else do
+                nodes <- withEntityText n txt (content True [])
+                -- merge text at either edge of the expansion with the
+                -- surrounding character data
+                let (chunks1, mid) = case nodes of
+                      NodeText x : r -> (x : chunks', r)
+                      _ -> (chunks', nodes)
+                case unsnocText mid of
+                  Nothing -> go chunks1
+                  Just (mid', trailing) -> do
+                    rest <- go (maybe [] pure trailing)
+                    pure (textNode chunks1 (mid' ++ rest))
         0x0D -> do
           skipUnsafe 1
           env <- ask

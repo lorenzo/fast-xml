@@ -79,7 +79,13 @@ skipCharData = ParserT \_fp !_r eob s0 n st ->
         _ -> case and# (classAt s) 0x01## of
           0## -> narrow (plusAddr# s 1#) lim
           _   -> OK# st () s n
-  in wide s0
+  -- a stop byte right away (typically the '<' of markup right after markup):
+  -- answer from the table without loading a word
+  in case eqAddr# s0 eob of
+    1# -> OK# st () s0 n
+    _ -> case and# (classAt s0) 0x01## of
+      0## -> wide s0
+      _   -> OK# st () s0 n
 {-# INLINE skipCharData #-}
 
 -- | The current byte, or @-1@ at end of input. Does not consume.

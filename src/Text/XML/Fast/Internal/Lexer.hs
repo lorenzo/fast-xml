@@ -32,12 +32,15 @@ module Text.XML.Fast.Internal.Lexer
   , Ref (..)
   , reference
   , predefined
+  , encodeChar
+  , utf8Length
   , withEntityText
   , enterEntity
   , entityEnd
   , entityResult
   , lookupGeneral
   , startTagRest
+  , startTagWith
   , wasEmptyTag
   , endTag
   , Markup (..)
@@ -51,6 +54,7 @@ module Text.XML.Fast.Internal.Lexer
 import Control.Monad (when, unless)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
+import Data.Primitive.SmallArray (SmallArray, indexSmallArray, smallArrayFromList)
 import Data.Bits (shiftR, (.&.), (.|.))
 import Data.Char (ord, toLower)
 import qualified Data.Map.Strict as M
@@ -302,26 +306,62 @@ markupKind = do
 --------------------------------------------------------------------------------
 -- References
 
-data Ref = RefChar B.ByteString | RefEntity B.ByteString
+-- | A reference in content or an attribute value: a character (from a
+-- character reference or one of the five predefined entities) or the name of
+-- a general entity.
+data Ref = RefCode {-# UNPACK #-} Int | RefEntity B.ByteString
 
--- | At @&@.
+-- | At @&@. The predefined entities are matched as complete literals, without
+-- the general name scanner.
 reference :: P Ref
 reference = do
   skipUnsafe 1
   c <- peekByte
-  if c == 0x23
-    then do
-      skipUnsafe 1
-      x <- peekByte
-      code <- if x == 0x78 then skipUnsafe 1 >> digits 16 0 False else digits 10 0 False
-      expect $(char ';') "';' after character reference"
-      unless (isXmlChar code) $
-        failAt ("character reference to illegal character #" ++ show code)
-      pure (RefChar (encodeChar code))
-    else do
+  case c of
+    0x23 -> skipUnsafe 1 >> RefCode <$> charRef
+    0x61 -> do
+      b1 <- peekByteAt 1
+      b2 <- peekByteAt 2
+      b3 <- peekByteAt 3
+      if b1 == 0x6D && b2 == 0x70 && b3 == 0x3B then skipUnsafe 4 >> pure (RefCode 0x26)
+      else if b1 == 0x70 && b2 == 0x6F && b3 == 0x73
+        then do
+          b4 <- peekByteAt 4
+          if b4 == 0x3B then skipUnsafe 5 >> pure (RefCode 0x27) else named
+      else named
+    0x6C -> lit2 0x74 0x3C
+    0x67 -> lit2 0x74 0x3E
+    0x71 -> do
+      b1 <- peekByteAt 1
+      b2 <- peekByteAt 2
+      b3 <- peekByteAt 3
+      b4 <- peekByteAt 4
+      if b1 == 0x75 && b2 == 0x6F && b3 == 0x74 && b4 == 0x3B
+        then skipUnsafe 5 >> pure (RefCode 0x22) else named
+    _ -> named
+  where
+    -- @lt;@ and @gt;@: second letter @t@, then @;@
+    lit2 :: Int -> Int -> P Ref
+    lit2 t code = do
+      b1 <- peekByteAt 1
+      b2 <- peekByteAt 2
+      if b1 == t && b2 == 0x3B then skipUnsafe 3 >> pure (RefCode code) else named
+    named :: P Ref
+    named = do
       n <- name
       expect $(char ';') "';' after entity reference"
       pure (RefEntity n)
+{-# INLINE reference #-}
+
+-- | A character reference after @&#@: returns the (legal) code point.
+charRef :: P Int
+charRef = do
+  x <- peekByte
+  code <- if x == 0x78 then skipUnsafe 1 >> digits 16 0 False else digits 10 0 False
+  expect $(char ';') "';' after character reference"
+  unless (isXmlChar code) $
+    failAt ("character reference to illegal character #" ++ show code)
+  pure code
   where
     digits :: Int -> Int -> Bool -> P Int
     digits base !acc seen = do
@@ -334,9 +374,24 @@ reference = do
         then if seen then pure acc else failAt "expected digits in character reference"
         else skipUnsafe 1 >> digits base (min 0x110000 (acc * base + d)) True
 
+-- | Number of bytes in the UTF-8 encoding of a code point.
+utf8Length :: Int -> Int
+utf8Length c
+  | c < 0x80 = 1
+  | c < 0x800 = 2
+  | c < 0x10000 = 3
+  | otherwise = 4
+{-# INLINE utf8Length #-}
+
+-- | One shared string per ASCII character, so that references like @&amp;@
+-- allocate nothing.
+asciiStrings :: SmallArray B.ByteString
+asciiStrings = smallArrayFromList [B.singleton (fromIntegral c) | c <- [0 .. 127 :: Int]]
+{-# NOINLINE asciiStrings #-}
+
 encodeChar :: Int -> B.ByteString
 encodeChar c
-  | c < 0x80 = B.singleton (w c)
+  | c < 0x80 = indexSmallArray asciiStrings c
   | c < 0x800 = B.pack [w (0xC0 .|. shiftR c 6), w (0x80 .|. c .&. 0x3F)]
   | c < 0x10000 = B.pack [w (0xE0 .|. shiftR c 12), w (0x80 .|. shiftR c 6 .&. 0x3F), w (0x80 .|. c .&. 0x3F)]
   | otherwise = B.pack [ w (0xF0 .|. shiftR c 18), w (0x80 .|. shiftR c 12 .&. 0x3F)
@@ -453,16 +508,14 @@ attSlow term mask acc0 = go acc0
           pure $! B.concat (reverse acc)
         else case c of
           0x26 -> reference >>= \case
-            RefChar bs -> go (bs : acc)
-            RefEntity n -> case predefined n of
-              Just bs -> go (bs : acc)
-              Nothing -> do
-                (t, simple) <- lookupGeneral n
-                if simple
-                  then countExpansion (B.length t) >> go (B.map wsToSpace t : acc)
-                  else do
-                    v <- withEntityText n t (attSlow (-1) cAttrDQ [])
-                    go (v : acc)
+            RefCode code -> go (encodeChar code : acc)
+            RefEntity n -> do
+              (t, simple) <- lookupGeneral n
+              if simple
+                then countExpansion (B.length t) >> go (B.map wsToSpace t : acc)
+                else do
+                  v <- withEntityText n t (attSlow (-1) cAttrDQ [])
+                  go (v : acc)
           0x0D -> do
             skipUnsafe 1
             inEnt <- envInEntity <$> ask
@@ -523,6 +576,42 @@ startTagRest ename = do
         case duplicate as of
           Just d -> failAt ("duplicate attribute '" ++ BC.unpack d ++ "'")
           Nothing -> pure as
+
+-- | Like 'startTagRest', but without building a list: each attribute is
+-- handed to @onAttr@ as soon as it is parsed, and @check@ runs once after
+-- the last attribute (where 'startTagRest' checks uniqueness). DTD defaults
+-- are not applied, so callers must use 'startTagRest' when the document
+-- declares attribute lists. Leaves the input where 'startTagRest' does.
+startTagWith
+  :: (B.ByteString -> B.ByteString -> FP.ParserT st Env PErr ())
+  -> FP.ParserT st Env PErr ()
+  -> FP.ParserT st Env PErr ()
+startTagWith onAttr check = go
+  where
+    go = do
+      c <- peekByte
+      if c == 0x3E || c == 0x2F
+        then end
+        else if isSpaceB c
+          then do
+            skipSpaces
+            c' <- peekByte
+            if c' == 0x3E || c' == 0x2F then end else do
+              n <- name
+              skipSpaces
+              expect $(char '=') "'=' after attribute name"
+              skipSpaces
+              v <- attValue
+              onAttr n v
+              go
+          else if c < 0 then failAt "unexpected end of input in start tag"
+          else failAt "expected whitespace, '>' or '/>' in start tag"
+    end = do
+      check
+      c <- peekByte
+      if c == 0x3E then skipUnsafe 1
+        else expect $(string "/>") "'>' or '/>'" >> skipUnsafe (-1)
+{-# INLINE startTagWith #-}
 
 -- | After 'startTagRest': consume the @>@ of an empty-element tag and return
 -- 'True', or return 'False' for a normal start tag.
@@ -786,10 +875,20 @@ entityValue = do
       case c of
         _ | c == q -> skipUnsafe 1 >> pure (B.concat (reverse acc'))
         0x26 -> do
-          (r, raw) <- withByteString reference (\r raw -> pure (r, raw))
-          case r of
-            RefChar bs -> go q (bs : acc')
-            RefEntity _ -> go q (raw : acc')
+          n <- peekByteAt 1
+          if n == 0x23
+            then do
+              skipUnsafe 2
+              code <- charRef
+              go q (encodeChar code : acc')
+            else do
+              -- general entity references, the predefined ones included,
+              -- are bypassed: kept verbatim for expansion at use
+              raw <- byteStringOf do
+                skipUnsafe 1
+                _ <- name
+                expect $(char ';') "';' after entity reference"
+              go q (raw : acc')
         0x25 -> failAt "parameter entity references are not allowed within markup declarations in the internal subset"
         0x0D -> do
           skipUnsafe 1

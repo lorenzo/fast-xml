@@ -246,7 +246,10 @@ sameAsDom bs = case (parse bs, C.parse bs) of
 
 compact :: TestTree
 compact = testGroup "compact DOM"
-  [ testCase "basic" $ sameAsDom "<?xml version='1.0'?><!--c--><a x='1' y=\"&lt;\"><b>t&amp;u</b><![CDATA[x]]><?p d?><!--k--><c/></a><!--e-->"
+  [ testCase "predefined literals" $ do
+      let Right d = C.parse "<!DOCTYPE a [<!ENTITY ampx 'A'>]><a>&ampx;&amp;&#233;</a>"
+      C.textContent (C.root d) @?= u "A&\233"
+  , testCase "basic" $ sameAsDom "<?xml version='1.0'?><!--c--><a x='1' y=\"&lt;\"><b>t&amp;u</b><![CDATA[x]]><?p d?><!--k--><c/></a><!--e-->"
   , testCase "entities with markup merge text" $
       sameAsDom "<!DOCTYPE a [<!ENTITY e 'x<b>y</b>z'><!ENTITY t 'T'>]><a>1&e;2&t;3</a>"
   , testCase "entity that is only text" $
@@ -254,7 +257,41 @@ compact = testGroup "compact DOM"
   , testCase "decoded attributes and DTD defaults" $
       sameAsDom "<!DOCTYPE a [<!ATTLIST a d CDATA 'dv' t NMTOKENS #IMPLIED>]><a v='a&#10;b' t=' x  y '/>"
   , testCase "CRLF text" $ sameAsDom "<a>x\r\ny\rz</a>"
+  , testCase "references next to text and markup" $
+      sameAsDom "<a>&amp;&lt;x&#233;&#x1F600;&gt;<b/>&quot;&apos;\r\n<c>&#10;</c></a>"
+  , testCase "entity names starting like predefined ones" $
+      sameAsDom "<!DOCTYPE a [<!ENTITY ampx 'A'><!ENTITY ltx 'L'><!ENTITY quo 'Q'>]><a>&ampx;&ltx;&quo;&amp;</a>"
+  , testCase "predefined references stay escaped in entity values" $
+      sameAsDom "<!DOCTYPE a [<!ENTITY e 'x&lt;b/>&#38;amp;y'>]><a>&e;</a>"
+  , testCase "many adjacent expansions merge into one text node" $
+      sameAsDom (B.concat ("<!DOCTYPE a [<!ENTITY e 'x<!--c-->y'><!ENTITY s 'S'>]><a>t" : replicate 500 "&s;&#233;&amp;" ++ ["&e;u</a>"]))
   , testCase "errors agree" $ mapM_ sameAsDom ["<a></b>", "<a>&x;</a>", "<a x='1' x='2'/>", "<a>"]
+  , testCase "attributes and duplicates" $ do
+      let attrs k = B.concat [ B.concat [" a", BC.pack (show j), "='", BC.pack (show j), "'"] | j <- [1 .. k :: Int] ]
+      mapM_ sameAsDom
+        [ "<r" <> attrs 12 <> "><e" <> attrs 30 <> "/></r>"
+        , "<r" <> attrs 12 <> " a3='x'/>"
+        , "<r" <> attrs 30 <> " a17='x' a2='y'/>"
+        , "<r b='1' c='2' b='3' c='4'/>"
+        , "<r><e x='1'/><e x='1' y='&amp;' z='&#233;'>t</e></r>"
+        , "<r x='1'y='2'/>", "<r x='1' y='2'", "<r x='1' / >" ]
+  , testCase "elements in entity text" $ mapM_ sameAsDom
+      [ "<!DOCTYPE a [<!ENTITY e '<b x=\"1\" y=\"2\"><c/>t</b>'>]><a>&e;<d>&e;</d></a>"
+      , "<!DOCTYPE a [<!ENTITY e '<b x=\"1\" x=\"2\"/>'>]><a>&e;</a>"
+      , "<!DOCTYPE a [<!ENTITY e '<b>'>]><a>&e;</b></a>"
+      , "<!DOCTYPE a [<!ENTITY e '</a>'>]><a>&e;</a>"
+      , "<!DOCTYPE a [<!ENTITY e '<b><c></c>'>]><a>&e;</b></a>"
+      , "<!DOCTYPE a [<!ENTITY f '<c>&#38;</c>'><!ENTITY e '<b>&f;&f;</b>'>]><a>&e;</a>" ]
+  , testCase "nesting and end tags" $ mapM_ sameAsDom
+      [ "<a><b><c></c><d/></b><e></e></a>", "<a><b></c></a>", "<a><b></a>", "<a><b>", "<a></a ><b/>"
+      , B.concat (replicate 2000 "<d>") <> B.concat (replicate 2000 "</d>") ]
+  , testCase "very deep nesting does not recurse" $ do
+      let n = 200000
+          Right d = C.parse (B.concat (replicate n "<d k='v'>") <> "x" <> B.concat (replicate n "</d>"))
+          depth nd = case C.childElements nd of
+            [c] -> 1 + depth c
+            _ -> 1 :: Int
+      depth (C.root d) @?= n
   , testCase "accessors" $ do
       let Right d = C.parse "<r><i k='v'>one</i><i>two</i><j/>tail</r>"
           r = C.root d
@@ -300,7 +337,8 @@ genNode :: Int -> Gen Node
 genNode n = frequency
   [ (4, NodeElement <$> genElement n)
   , (4, NodeText <$> genText)
-  , (1, NodeCData <$> genText)
+  -- "]]>" inside CDATA renders as two sections, so leave it out
+  , (1, NodeCData . noCdEnd <$> genText)
   , (1, NodeComment . B.filter (/= 0x2D) <$> genText)
   , (1, NodeInstruction . Instruction "pi" . B.filter (\w -> w /= 0x3F && w /= 0x0D) . dropSp <$> genText)
   ]
@@ -330,3 +368,9 @@ roundTrip = testGroup "round trip"
           count el = 1 + sum (map count (children el))
       in SAX.fold SAX.defaultHandler { SAX.onStartElement = \c _ _ -> c + 1 } (0 :: Int) bs === Right (count e)
   ]
+
+-- | Remove every "]]>" (repeatedly, so none is left).
+noCdEnd :: B.ByteString -> B.ByteString
+noCdEnd t = case B.breakSubstring "]]>" t of
+  (a, r) | B.null r -> a
+         | otherwise -> noCdEnd (a <> B.drop 3 r)

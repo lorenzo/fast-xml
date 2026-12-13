@@ -114,17 +114,22 @@ cabal test
 `cabal bench`, GHC 9.14.1 `-O2`, `+RTS -A64m`, aarch64 (10 cores, one used).
 Every parser's result is forced completely.
 
-| input | fast-xml DOM | fast-xml compact | fast-xml SAX | xeno DOM | hexml | xml-conduit | xml |
-|---|---|---|---|---|---|---|---|
-| small, 4 KB | **8.2 µs** | 11.5 µs | 7.6 µs | 11.3 µs | 8.9 µs | 150 µs | 361 µs |
-| records, 8.7 MB | 31.5 ms | 21.2 ms | 13.5 ms | 22.0 ms | **15.4 ms** | 501 ms | 2.62 s |
-| prose, 5 MB (entities, CDATA, comments) | 22.9 ms | 16.8 ms | 10.6 ms | 7.9 ms | **6.8 ms** | 482 ms | timed out (>120 s) |
-| deep, 5000 levels | 633 µs | 708 µs | 480 µs | 657 µs | **589 µs** | 13.7 ms | — |
+| input | fast-xml DOM | fast-xml compact | fast-xml SAX | xeno DOM | hexml |
+|---|---|---|---|---|---|
+| small, 4 KB | **9.9 µs** | 13.5 µs | 9.4 µs | 11.8 µs | 10.0 µs |
+| records, 8.7 MB | 38.8 ms | 23.1 ms | 17.7 ms | 24.3 ms | **17.0 ms** |
+| prose, 5 MB (entities, CDATA, comments) | 23.4 ms | 14.2 ms | 10.3 ms | 8.6 ms | **7.8 ms** |
+| deep, 5000 levels | 686 µs | 802 µs | 557 µs | 707 µs | **677 µs** |
 
-Bold marks the fastest tree-building parser. The DOM columns include a full
-walk of the resulting tree. Measuring the parse alone, the compact DOM against
-xeno's DOM is 8.3 vs 8.5 µs, 16.3 vs 17.5 ms, 13.5 vs 6.4 ms and 553 vs
-389 µs.
+Bold marks the fastest tree-building parser. The table comes from one run;
+the machine is a shared VM, so compare columns rather than absolute times.
+The DOM columns include a full walk of the resulting tree. Measuring the parse
+alone, the compact DOM against xeno's DOM is 8.8 vs 9.3 µs, 16.7 vs 20.2 ms,
+11.1 vs 7.4 ms and 566 vs 468 µs.
+
+The complete parsers `xml-conduit` and `xml` are far slower (measured in an
+earlier run: 150 µs and 361 µs on the small input, 501 ms and 2.62 s on
+records, 482 ms and over 120 s on prose), so they are left out of the table.
 
 **Not equal work.** xeno and hexml do not decode entity or character
 references, do not normalise attributes or line endings, do not check
@@ -135,8 +140,10 @@ are complete parsers, like fast-xml.
 
 On large documents the ordinary DOM pays for garbage collection of its
 heap-allocated tree. The compact DOM avoids that the same way xeno does,
-with a flat array of offsets. What remains on the prose input is the
-decoding of entity and character references, which xeno and hexml skip.
+with a flat array of offsets. Text with references is decoded straight into
+a side buffer, without intermediate chunks. What remains on the prose input
+is the cost of decoding entity and character references and of checking
+characters, which xeno and hexml skip.
 
 ### How
 

@@ -123,17 +123,15 @@ content h inEnt s0 chunks0 = go s0 chunks0
             let !s' = emit s chunks'
             go (onInstruction h s' i) []
         0x26 -> reference >>= \case
-          RefChar bs -> go s (bs : chunks')
-          RefEntity n -> case predefined n of
-            Just bs -> go s (bs : chunks')
-            Nothing -> do
-              (txt, simple) <- lookupGeneral n
-              if simple
-                then countExpansion (B.length txt) >> go s (txt : chunks')
-                else do
-                  let !s0 = emit s chunks'
-                  s' <- withEntityText n txt (content h True s0 [])
-                  go s' []
+          RefCode code -> go s (encodeChar code : chunks')
+          RefEntity n -> do
+            (txt, simple) <- lookupGeneral n
+            if simple
+              then countExpansion (B.length txt) >> go s (txt : chunks')
+              else do
+                let !s0 = emit s chunks'
+                s' <- withEntityText n txt (content h True s0 [])
+                go s' []
         0x0D -> do
           skipUnsafe 1
           env <- ask
