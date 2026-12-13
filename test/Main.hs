@@ -1,0 +1,332 @@
+module Main (main) where
+
+import qualified Data.ByteString as B
+import qualified Data.ByteString.Char8 as BC
+import Data.Either (isLeft)
+import Data.List (isInfixOf)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Test.Tasty
+import Test.Tasty.HUnit
+import Test.Tasty.QuickCheck
+
+import Text.XML.Fast
+import Text.XML.Fast.Namespace
+import qualified Text.XML.Fast.SAX as SAX
+import qualified Text.XML.Fast.Compact as C
+
+import Conformance (conformanceTests)
+
+main :: IO ()
+main = do
+  conf <- conformanceTests
+  defaultMain $ testGroup "fast-xml"
+    [ basics, textTests, attributes, entities, dtd, errors, encodings
+    , namespaces, sax, compact, roundTrip, conf ]
+
+-- | UTF-8 encode (OverloadedStrings ByteString literals truncate to Latin-1).
+u :: String -> B.ByteString
+u = TE.encodeUtf8 . T.pack
+
+root :: B.ByteString -> Element
+root s = either (error . renderError) docRoot (parse s)
+
+kids :: B.ByteString -> [Node]
+kids = elementChildren . root
+
+failsWith :: B.ByteString -> String -> Assertion
+failsWith s needle = case parse s of
+  Right d -> assertFailure ("expected failure, got " ++ show d)
+  Left e -> assertBool ("error " ++ show (errorMessage e) ++ " should mention " ++ show needle)
+                       (needle `isInfixOf` errorMessage e)
+
+basics :: TestTree
+basics = testGroup "basics"
+  [ testCase "empty element" $ root "<a/>" @?= Element "a" [] []
+  , testCase "nested" $ root "<a><b>x</b><c/></a>" @?=
+      Element "a" [] [NodeElement (Element "b" [] [NodeText "x"]), NodeElement (Element "c" [] [])]
+  , testCase "end tag with space" $ root "<a></a  >" @?= Element "a" [] []
+  , testCase "comment, PI, CDATA" $ kids "<a><!-- c --><?t d?><![CDATA[<&]]></a>" @?=
+      [NodeComment " c ", NodeInstruction (Instruction "t" "d"), NodeCData "<&"]
+  , testCase "PI without data" $ kids "<a><?t?></a>" @?= [NodeInstruction (Instruction "t" "")]
+  , testCase "prolog" $ do
+      let Right d = parse "<?xml version=\"1.0\" encoding='UTF-8' standalone=\"yes\"?>\n<!-- hi --><?pi x?>\n<!DOCTYPE r SYSTEM \"r.dtd\"><r/><!--end-->"
+          p = docProlog d
+      prologDecl p @?= Just (XmlDecl "1.0" (Just "UTF-8") (Just True))
+      prologBefore p @?= [MiscComment " hi ", MiscInstruction (Instruction "pi" "x")]
+      prologDoctype p @?= Just (Doctype "r" (Just (SystemID "r.dtd")) Nothing)
+      docEpilog d @?= [MiscComment "end"]
+  , testCase "unicode names" $ root (u "<résumé ñ='1'/>") @?= Element (u "résumé") [Attribute (u "ñ") "1"] []
+  , testCase "CJK names" $ root (u "<文書/>") @?= Element (u "文書") [] []
+  , testCase "zero-copy text" $ do
+      let input = "<a>hello</a>"
+      [NodeText t] <- pure (kids input)
+      t @?= "hello"
+  ]
+
+textTests :: TestTree
+textTests = testGroup "character data"
+  [ testCase "predefined entities" $ kids "<a>&lt;&gt;&amp;&apos;&quot;</a>" @?= [NodeText "<>&'\""]
+  , testCase "char refs" $ kids "<a>&#65;&#x42;&#x20AC;&#128512;</a>" @?= [NodeText (u "AB€😀")]
+  , testCase "text merges around refs" $ kids "<a>x &amp; y</a>" @?= [NodeText "x & y"]
+  , testCase "CRLF normalised" $ kids "<a>a\r\nb\rc\n</a>" @?= [NodeText "a\nb\nc\n"]
+  , testCase "CR in CDATA normalised" $ kids "<a><![CDATA[a\r\nb]]></a>" @?= [NodeCData "a\nb"]
+  , testCase "] alone is fine" $ kids "<a>a]b]]c</a>" @?= [NodeText "a]b]]c"]
+  , testCase "]]> rejected" $ "<a>a]]>b</a>" `failsWith` "]]>"
+  , testCase "textContent" $ textContent (root "<a>x<b>y<![CDATA[z]]></b></a>") @?= "xyz"
+  ]
+
+attributes :: TestTree
+attributes = testGroup "attributes"
+  [ testCase "both quotes" $ elementAttrs (root "<a x=\"1\" y='2'/>") @?= [Attribute "x" "1", Attribute "y" "2"]
+  , testCase "spaces around =" $ elementAttrs (root "<a x = \"1\"/>") @?= [Attribute "x" "1"]
+  , testCase "normalisation" $ elementAttrs (root "<a x=\"a\tb\nc\r\nd\"/>") @?= [Attribute "x" "a b c d"]
+  , testCase "char ref whitespace kept" $ elementAttrs (root "<a x=\"a&#10;b&#9;\"/>") @?= [Attribute "x" "a\nb\t"]
+  , testCase "refs" $ elementAttrs (root "<a x=\"&lt;&amp;&quot;'\"/>") @?= [Attribute "x" "<&\"'"]
+  , testCase "duplicate" $ "<a x='1' x='2'/>" `failsWith` "duplicate attribute"
+  , testCase "duplicate among many" $
+      "<a a='1' b='1' c='1' d='1' e='1' f='1' g='1' h='1' i='1' j='1' k='1' l='1' m='1' a='2'/>" `failsWith` "duplicate"
+  , testCase "< rejected" $ "<a x='<'/>" `failsWith` "'<'"
+  , testCase "missing space" $ "<a x='1'y='2'/>" `failsWith` "whitespace"
+  , testCase "attr lookup" $ attr "y" (root "<a x='1' y='2'/>") @?= Just "2"
+  ]
+
+entities :: TestTree
+entities = testGroup "entities"
+  [ testCase "internal text entity" $
+      kids "<!DOCTYPE a [<!ENTITY e 'hello'>]><a>&e; world</a>" @?= [NodeText "hello world"]
+  , testCase "entity with markup" $
+      kids "<!DOCTYPE a [<!ENTITY e '<b>x</b>y'>]><a>1&e;2</a>" @?=
+        [NodeText "1", NodeElement (Element "b" [] [NodeText "x"]), NodeText "y2"]
+  , testCase "nested entities" $
+      kids "<!DOCTYPE a [<!ENTITY x 'X'><!ENTITY y '[&x;&x;]'>]><a>&y;</a>" @?= [NodeText "[XX]"]
+  , testCase "entity in attribute" $
+      elementAttrs (root "<!DOCTYPE a [<!ENTITY x 'a&#9;b'><!ENTITY y '&x;!'>]><a v='&y;'/>")
+        @?= [Attribute "v" "a b!"]
+  , testCase "char ref in entity value expanded at declaration" $
+      kids "<!DOCTYPE a [<!ENTITY e '&#60;b/>'>]><a>&e;</a>" @?= [NodeElement (Element "b" [] [])]
+  , testCase "double-escaped amp (XML spec 4.6)" $
+      kids "<!DOCTYPE a [<!ENTITY amp2 '&#38;#38;'>]><a>&amp2;</a>" @?= [NodeText "&"]
+  , testCase "first declaration wins" $
+      kids "<!DOCTYPE a [<!ENTITY e '1'><!ENTITY e '2'>]><a>&e;</a>" @?= [NodeText "1"]
+  , testCase "parameter entity expands declarations" $
+      kids "<!DOCTYPE a [<!ENTITY % d '<!ENTITY e \"pe\">'>%d;]><a>&e;</a>" @?= [NodeText "pe"]
+  , testCase "undeclared" $ "<a>&nope;</a>" `failsWith` "undeclared entity"
+  , testCase "recursive" $ "<!DOCTYPE a [<!ENTITY x '&y;'><!ENTITY y '&x;'>]><a>&x;</a>" `failsWith` "recursive"
+  , testCase "unbalanced markup in entity" $ "<!DOCTYPE a [<!ENTITY e '<b>'>]><a>&e;</b></a>" `failsWith` "entity"
+  , testCase "external entity not loaded" $
+      "<!DOCTYPE a [<!ENTITY e SYSTEM 'file:///etc/passwd'>]><a>&e;</a>" `failsWith` "external entity"
+  , testCase "billion laughs" $ billionLaughs `failsWith` "expansion limit"
+  , testCase "expansion limit configurable" $ do
+      let doc = "<!DOCTYPE a [<!ENTITY e '0123456789'>]><a>&e;&e;&e;</a>"
+      assertBool "should fail" (isLeft (parseWith defaultParseOptions { optEntityExpansionLimit = 25 } doc))
+      assertBool "should pass" (not (isLeft (parseWith defaultParseOptions { optEntityExpansionLimit = 30 } doc)))
+  , testCase "doctype processing can be disabled" $
+      assertBool "undeclared" (isLeft (parseWith defaultParseOptions { optProcessDoctype = False }
+        "<!DOCTYPE a [<!ENTITY e 'x'>]><a>&e;</a>"))
+  ]
+
+billionLaughs :: B.ByteString
+billionLaughs = BC.unlines $
+  [ "<!DOCTYPE lolz [", "<!ENTITY lol \"lol\">" ] ++
+  [ BC.pack ("<!ENTITY lol" ++ show i ++ " \"" ++ concat (replicate 10 ("&lol" ++ prev i ++ ";")) ++ "\">")
+  | i <- [1 .. 9 :: Int] ] ++
+  [ "]>", "<lolz>&lol9;</lolz>" ]
+  where prev 1 = ""
+        prev i = show (i - 1)
+
+dtd :: TestTree
+dtd = testGroup "DTD"
+  [ testCase "default attributes" $
+      elementAttrs (root "<!DOCTYPE a [<!ATTLIST a x CDATA 'dx' y CDATA #IMPLIED z CDATA #FIXED 'fz'>]><a x='given'/>")
+        @?= [Attribute "x" "given", Attribute "z" "fz"]
+  , testCase "non-CDATA normalisation" $
+      elementAttrs (root "<!DOCTYPE a [<!ATTLIST a t NMTOKENS #IMPLIED>]><a t='  a   b  '/>")
+        @?= [Attribute "t" "a b"]
+  , testCase "full internal subset" $ do
+      let doc = B.concat
+            [ "<!DOCTYPE doc [\n"
+            , "<!ELEMENT doc (head, (p | list)*, foot?)>\n"
+            , "<!ELEMENT p (#PCDATA | em)*>\n"
+            , "<!ELEMENT em (#PCDATA)>\n"
+            , "<!ELEMENT br EMPTY>\n<!ELEMENT any ANY>\n"
+            , "<!ATTLIST doc id ID #REQUIRED kind (a|b|c) 'a' n NOTATION (gif) #IMPLIED>\n"
+            , "<!NOTATION gif PUBLIC '-//GIF//EN'>\n"
+            , "<!NOTATION png SYSTEM 'png'>\n"
+            , "<!ENTITY logo SYSTEM 'logo.gif' NDATA gif>\n"
+            , "<?pi in dtd?><!-- comment in dtd -->\n"
+            , "]>\n<doc id='x'/>" ]
+      elementAttrs (root doc) @?= [Attribute "id" "x", Attribute "kind" "a"]
+      case prologDoctype . docProlog <$> parse doc of
+        Right (Just dt) -> assertBool "subset kept" (maybe False ("NOTATION gif" `B.isInfixOf`) (doctypeInternalSubset dt))
+        Right Nothing -> assertFailure "no doctype"
+        Left e -> assertFailure (renderError e)
+  , testCase "bad content model" $ "<!DOCTYPE a [<!ELEMENT a (b|c,d)>]><a/>" `failsWith` "separator"
+  , testCase "PE ref inside declaration" $ "<!DOCTYPE a [<!ENTITY % p 'x'><!ENTITY e '%p;'>]><a/>" `failsWith` "parameter entity"
+  ]
+
+errors :: TestTree
+errors = testGroup "errors"
+  [ testCase "mismatched tag" $ "<a></b>" `failsWith` "mismatched end tag"
+  , testCase "mismatched prefix" $ "<abc></ab>" `failsWith` "mismatched"
+  , testCase "unclosed" $ "<a><b></b>" `failsWith` "unclosed"
+  , testCase "no root" $ "<!-- x -->" `failsWith` "root"
+  , testCase "two roots" $ "<a/><b/>" `failsWith` "after the root"
+  , testCase "text after root" $ "<a/>x" `failsWith` "after the root"
+  , testCase "double hyphen in comment" $ "<a><!-- a -- b --></a>" `failsWith` "'--'"
+  , testCase "late XML decl" $ " <?xml version='1.0'?><a/>" `failsWith` "XML declaration"
+  , testCase "bad version" $ "<?xml version='2.0'?><a/>" `failsWith` "version"
+  , testCase "control char" $ "<a>\1</a>" `failsWith` "illegal character"
+  , testCase "illegal char ref" $ "<a>&#0;</a>" `failsWith` "illegal character"
+  , testCase "U+FFFE" $ "<a>\xEF\xBF\xBE</a>" `failsWith` "U+FFFE"
+  , testCase "invalid UTF-8" $ "<a>\xC3\x28</a>" `failsWith` "UTF-8"
+  , testCase "bad name start" $ "<1a/>" `failsWith` "name"
+  , testCase "line and column" $ case parse "<a>\n  <b>\n</a>" of
+      Left e -> (errorLine e, errorColumn e) @?= (3, 3)
+      Right _ -> assertFailure "should fail"
+  , testCase "unterminated comment" $ "<a><!-- x" `failsWith` "unterminated comment"
+  ]
+
+encodings :: TestTree
+encodings = testGroup "encodings"
+  [ testCase "UTF-8 BOM" $ root "\xEF\xBB\xBF<a/>" @?= Element "a" [] []
+  , testCase "UTF-16LE" $ root (utf16le "\xFEFF<a>é</a>") @?= Element "a" [] [NodeText (u "é")]
+  , testCase "UTF-16BE" $ root (utf16be "\xFEFF<a>€</a>") @?= Element "a" [] [NodeText (u "€")]
+  , testCase "ISO-8859-1" $ root "<?xml version='1.0' encoding='ISO-8859-1'?><a>\xE9</a>" @?= Element "a" [] [NodeText (u "é")]
+  , testCase "unsupported" $ "<?xml version='1.0' encoding='EBCDIC'?><a/>" `failsWith` "unsupported encoding"
+  ]
+  where
+    utf16le = TE.encodeUtf16LE . T.pack
+    utf16be = TE.encodeUtf16BE . T.pack
+
+namespaces :: TestTree
+namespaces = testGroup "namespaces"
+  [ testCase "resolution" $ do
+      let Right e = resolveElement (root "<a xmlns='urn:d' xmlns:p='urn:p'><p:b p:x='1' y='2'/><c/></a>")
+      neName e @?= QName (Just "urn:d") "a" Nothing
+      let [NNodeElement b, NNodeElement c] = neChildren e
+      neName b @?= QName (Just "urn:p") "b" (Just "p")
+      neAttrs b @?= [NAttribute (QName (Just "urn:p") "x" Nothing) "1", NAttribute (QName Nothing "y" Nothing) "2"]
+      neName c @?= QName (Just "urn:d") "c" Nothing
+  , testCase "undeclare default" $ do
+      let Right e = resolveElement (root "<a xmlns='urn:d'><b xmlns=''/></a>")
+          [NNodeElement b] = neChildren e
+      qnNamespace (neName b) @?= Nothing
+  , testCase "xml prefix" $ fmap (map naName . neAttrs) (resolveElement (root "<a xml:lang='en'/>"))
+      @?= Right [QName (Just xmlNamespace) "lang" Nothing]
+  , testCase "undeclared prefix" $ assertBool "fails" (isLeft (resolveElement (root "<p:a/>")))
+  , testCase "duplicate expanded attribute" $
+      assertBool "fails" (isLeft (resolveElement (root "<a xmlns:p='u' xmlns:q='u' p:x='1' q:x='2'/>")))
+  ]
+
+sax :: TestTree
+sax = testGroup "SAX"
+  [ testCase "count elements" $
+      SAX.fold SAX.defaultHandler { SAX.onStartElement = \n _ _ -> n + 1 } (0 :: Int) "<a><b/><c><d/></c></a>" @?= Right 4
+  , testCase "events" $ do
+      let h = SAX.defaultHandler
+            { SAX.onStartElement = \s n as -> s ++ ["<" ++ BC.unpack n ++ concatMap (\(Attribute k v) -> " " ++ BC.unpack k ++ "=" ++ BC.unpack v) as]
+            , SAX.onEndElement = \s n -> s ++ ["/" ++ BC.unpack n]
+            , SAX.onText = \s t -> s ++ [show t]
+            , SAX.onCData = \s t -> s ++ ["cdata " ++ show t]
+            , SAX.onComment = \s t -> s ++ ["comment " ++ show t]
+            }
+      SAX.fold h [] "<!--x--><a k='v'>t&amp;u<b/><![CDATA[c]]></a>" @?=
+        Right ["comment \"x\"", "<a k=v", "\"t&u\"", "<b", "/b", "cdata \"c\"", "/a"]
+  , testCase "errors agree with DOM" $
+      fmap (const ()) (SAX.fold SAX.defaultHandler () "<a><b></a>") @?= fmap (const ()) (parse "<a><b></a>")
+  ]
+
+-- | The compact DOM must agree with the regular DOM.
+sameAsDom :: B.ByteString -> Assertion
+sameAsDom bs = case (parse bs, C.parse bs) of
+  (Right d, Right c) -> C.toDocument c @?= d
+  (Left e, Left e') -> e' @?= e
+  (a, b) -> assertFailure ("DOM: " ++ show a ++ "\ncompact: " ++ show (fmap C.toDocument b))
+
+compact :: TestTree
+compact = testGroup "compact DOM"
+  [ testCase "basic" $ sameAsDom "<?xml version='1.0'?><!--c--><a x='1' y=\"&lt;\"><b>t&amp;u</b><![CDATA[x]]><?p d?><!--k--><c/></a><!--e-->"
+  , testCase "entities with markup merge text" $
+      sameAsDom "<!DOCTYPE a [<!ENTITY e 'x<b>y</b>z'><!ENTITY t 'T'>]><a>1&e;2&t;3</a>"
+  , testCase "entity that is only text" $
+      sameAsDom "<!DOCTYPE a [<!ENTITY e '&#60;&#62;x'>]><a>1&e;2<b/>&e;</a>"
+  , testCase "decoded attributes and DTD defaults" $
+      sameAsDom "<!DOCTYPE a [<!ATTLIST a d CDATA 'dv' t NMTOKENS #IMPLIED>]><a v='a&#10;b' t=' x  y '/>"
+  , testCase "CRLF text" $ sameAsDom "<a>x\r\ny\rz</a>"
+  , testCase "errors agree" $ mapM_ sameAsDom ["<a></b>", "<a>&x;</a>", "<a x='1' x='2'/>", "<a>"]
+  , testCase "accessors" $ do
+      let Right d = C.parse "<r><i k='v'>one</i><i>two</i><j/>tail</r>"
+          r = C.root d
+      C.name r @?= "r"
+      map C.name (C.childElements r) @?= ["i", "i", "j"]
+      map C.textContent (C.childrenNamed "i" r) @?= ["one", "two"]
+      fmap (C.attr "k") (C.child "i" r) @?= Just (Just "v")
+      C.textContent r @?= "onetwotail"
+      length (C.descendants r) @?= 3
+      map C.kind (C.children r) @?= [C.ElementNode, C.ElementNode, C.ElementNode, C.TextNode]
+  ]
+
+--------------------------------------------------------------------------------
+-- Round trip
+
+newtype Doc = Doc Element deriving Show
+
+instance Arbitrary Doc where
+  arbitrary = Doc <$> sized genElement
+  shrink (Doc e) = Doc <$> shrinkElement e
+
+genName :: Gen B.ByteString
+genName = do
+  s <- elements (["a", "b", "x", "ns:el", "_u", "é", "名"] :: [String])
+  rest <- listOf (elements "abc-.1")
+  pure (TE.encodeUtf8 (T.pack (s ++ take 4 rest)))
+
+genText :: Gen B.ByteString
+genText = TE.encodeUtf8 . T.pack <$> listOf1 (frequency
+  [(10, elements "abc xyz"), (2, elements "<>&\"'\n\t"), (1, elements "é€😀]")])
+
+genElement :: Int -> Gen Element
+genElement n = do
+  nm <- genName
+  names <- nubBy' <$> listOf genName
+  vals <- vectorOf (length names) (oneof [pure "", genText])
+  k <- if n <= 1 then pure 0 else choose (0, 4)
+  cs <- vectorOf k (genNode (n `div` 2))
+  pure (Element nm (zipWith Attribute names vals) (mergeText cs))
+  where nubBy' = foldr (\x acc -> if x `elem` acc then acc else x : acc) []
+
+genNode :: Int -> Gen Node
+genNode n = frequency
+  [ (4, NodeElement <$> genElement n)
+  , (4, NodeText <$> genText)
+  , (1, NodeCData <$> genText)
+  , (1, NodeComment . B.filter (/= 0x2D) <$> genText)
+  , (1, NodeInstruction . Instruction "pi" . B.filter (\w -> w /= 0x3F && w /= 0x0D) . dropSp <$> genText)
+  ]
+  where dropSp = BC.dropWhile (`elem` (" \t\n" :: String))
+
+mergeText :: [Node] -> [Node]
+mergeText (NodeText a : NodeText b : r) = mergeText (NodeText (a <> b) : r)
+mergeText (x : r) = x : mergeText r
+mergeText [] = []
+
+shrinkElement :: Element -> [Element]
+shrinkElement (Element n as cs) =
+  [ Element n as' cs | as' <- shrinkList (const []) as ] ++
+  [ Element n as (mergeText cs') | cs' <- shrinkList (const []) cs ] ++
+  [ e | NodeElement e <- cs ]
+
+roundTrip :: TestTree
+roundTrip = testGroup "round trip"
+  [ testProperty "parse . render == id" $ \(Doc e) ->
+      let d = Document (Prolog Nothing [] Nothing []) e []
+      in parse (render d) === Right d
+  , testProperty "compact DOM equals DOM" $ \(Doc e) ->
+      let bs = renderElement e
+      in fmap C.toDocument (C.parse bs) === parse bs
+  , testProperty "SAX sees the same elements as DOM" $ \(Doc e) ->
+      let bs = renderElement e
+          count el = 1 + sum (map count (children el))
+      in SAX.fold SAX.defaultHandler { SAX.onStartElement = \c _ _ -> c + 1 } (0 :: Int) bs === Right (count e)
+  ]

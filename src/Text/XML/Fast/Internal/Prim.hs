@@ -1,0 +1,184 @@
+{-# LANGUAGE PatternSynonyms #-}
+{-# LANGUAGE TemplateHaskell #-}
+
+-- | Hand-written scanning primitives on top of flatparse's internal
+-- representation. These are the hot loops of the parser.
+module Text.XML.Fast.Internal.Prim
+  ( byteClass
+  , skipUntilClass
+  , skipCharData
+  , peekByte
+  , peekByteAt
+  , skipUnsafe
+  , skipNameChars
+  , isNameStartCode
+  , isNameCharCode
+  , isXmlChar
+  , skipSpaces
+  ) where
+
+import Data.Bits ((.&.))
+import Data.Word (Word8)
+import FlatParse.Stateful (ParserT (..), pattern OK#)
+import GHC.Exts
+import GHC.Word (Word8 (..))
+import Language.Haskell.TH (litE, stringPrimL)
+
+import Text.XML.Fast.Internal.Tables
+
+-- | Class bits of a byte.
+byteClass :: Word8 -> Word8
+byteClass (W8# w) = W8# (indexWord8OffAddr# $(litE (stringPrimL stopTable)) (word2Int# (word8ToWord# w)))
+{-# INLINE byteClass #-}
+
+classAt :: Addr# -> Word#
+classAt s = word8ToWord#
+  (indexWord8OffAddr# $(litE (stringPrimL stopTable)) (word2Int# (word8ToWord# (indexWord8OffAddr# s 0#))))
+{-# INLINE classAt #-}
+
+-- | Advance while the current byte does not have any of the given class bits
+-- set. Stops at the first such byte or at the end of input. Never fails.
+skipUntilClass :: Word8 -> ParserT st r e ()
+skipUntilClass (W8# m') = ParserT \_fp !_r eob s0 n st ->
+  let !m = word8ToWord# m'
+      go s = case eqAddr# s eob of
+        1# -> OK# st () s n
+        _  -> case and# (classAt s) m of
+          0## -> go (plusAddr# s 1#)
+          _   -> OK# st () s n
+  in go s0
+{-# INLINE skipUntilClass #-}
+
+-- | 'skipUntilClass' 'cText', eight bytes at a time (SWAR). A word is
+-- skipped whole when it contains no @<@, @&@, @]@, @0xEF@ and no byte below
+-- 0x20; otherwise its bytes are classified one by one with the table (which
+-- lets TAB and LF through).
+skipCharData :: ParserT st r e ()
+skipCharData = ParserT \_fp !_r eob s0 n st ->
+  let ones = 0x0101010101010101##
+      highs = 0x8080808080808080##
+      hasZero x = and# (and# (minusWord# x ones) (not# x)) highs
+      bcast b = timesWord# ones b
+      lt = bcast 0x3C##
+      amp = bcast 0x26##
+      rsq = bcast 0x5D##
+      ef = bcast 0xEF##
+      below20 x = and# (and# (minusWord# x (bcast 0x20##)) (not# x)) highs
+      wide s = case 8# <=# minusAddr# eob s of
+        1# -> let x = word64ToWord# (indexWord64OffAddr# s 0#) in
+          case or# (or# (hasZero (xor# x lt)) (hasZero (xor# x amp)))
+                   (or# (or# (hasZero (xor# x rsq)) (hasZero (xor# x ef))) (below20 x)) of
+            0## -> wide (plusAddr# s 8#)
+            _   -> narrow s (plusAddr# s 8#)
+        _ -> narrow s eob
+      -- classify bytes in [s, lim) individually
+      narrow s lim = case eqAddr# s lim of
+        1# -> case eqAddr# s eob of
+          1# -> OK# st () s n
+          _  -> wide s
+        _ -> case and# (classAt s) 0x01## of
+          0## -> narrow (plusAddr# s 1#) lim
+          _   -> OK# st () s n
+  in wide s0
+{-# INLINE skipCharData #-}
+
+-- | The current byte, or @-1@ at end of input. Does not consume.
+peekByte :: ParserT st r e Int
+peekByte = ParserT \_fp !_r eob s n st -> case eqAddr# s eob of
+  1# -> OK# st (-1) s n
+  -- the read is forced with a case: GHC will not speculate a memory read, so
+  -- writing it inside the result would allocate a thunk
+  _  -> case indexWord8OffAddr# s 0# of
+    w -> OK# st (I# (word2Int# (word8ToWord# w))) s n
+{-# INLINE peekByte #-}
+
+-- | The byte at the given offset from the current position, or @-1@ if that
+-- is past the end of input.
+peekByteAt :: Int -> ParserT st r e Int
+peekByteAt (I# i) = ParserT \_fp !_r eob s n st -> case i <# minusAddr# eob s of
+  1# -> case indexWord8OffAddr# s i of
+    w -> OK# st (I# (word2Int# (word8ToWord# w))) s n
+  _  -> OK# st (-1) s n
+{-# INLINE peekByteAt #-}
+
+-- | Skip bytes without a bounds check. Only use after 'peekByte' /
+-- 'peekByteAt' established that they exist.
+skipUnsafe :: Int -> ParserT st r e ()
+skipUnsafe (I# i) = ParserT \_fp !_r _eob s n st -> OK# st () (plusAddr# s i) n
+{-# INLINE skipUnsafe #-}
+
+-- | Skip XML whitespace (#x20 | #x9 | #xD | #xA). Never fails.
+skipSpaces :: ParserT st r e ()
+skipSpaces = ParserT \_fp !_r eob s0 n st ->
+  let go s = case eqAddr# s eob of
+        1# -> OK# st () s n
+        _  -> case word8ToWord# (indexWord8OffAddr# s 0#) of
+          0x20## -> go (plusAddr# s 1#)
+          0x0A## -> go (plusAddr# s 1#)
+          0x09## -> go (plusAddr# s 1#)
+          0x0D## -> go (plusAddr# s 1#)
+          _      -> OK# st () s n
+  in go s0
+{-# INLINE skipSpaces #-}
+
+-- | Skip any number of XML NameChars. The input must be valid UTF-8.
+skipNameChars :: ParserT st r e ()
+skipNameChars = ParserT \_fp !_r eob s0 n st ->
+  let go s = case eqAddr# s eob of
+        1# -> OK# st () s n
+        _  -> let b = word8ToWord# (indexWord8OffAddr# s 0#) in
+          case ltWord# b 0x80## of
+            1# -> case and# (classAt s) 0x08## of
+              0## -> OK# st () s n
+              _   -> go (plusAddr# s 1#)
+            _  -> case decode s eob of
+              (# c, len #) -> case isNameCharCode (I# c) of
+                True  -> go (plusAddr# s len)
+                False -> OK# st () s n
+  in go s0
+{-# INLINE skipNameChars #-}
+
+-- | Decode a non-ASCII UTF-8 sequence at the given address. Returns the code
+-- point and the sequence length. Assumes valid UTF-8; returns a non-name code
+-- point if the sequence would run past the end of input.
+decode :: Addr# -> Addr# -> (# Int#, Int# #)
+decode s eob =
+  let b0 = word2Int# (word8ToWord# (indexWord8OffAddr# s 0#))
+      avail = minusAddr# eob s
+      cont i = word2Int# (word8ToWord# (indexWord8OffAddr# s i)) `andI#` 0x3F#
+  in if isTrue# (b0 <# 0xE0#)
+       then if isTrue# (avail <# 2#) then (# 0#, 1# #)
+            else (# ((b0 `andI#` 0x1F#) `uncheckedIShiftL#` 6#) `orI#` cont 1#, 2# #)
+     else if isTrue# (b0 <# 0xF0#)
+       then if isTrue# (avail <# 3#) then (# 0#, 1# #)
+            else (# ((b0 `andI#` 0x0F#) `uncheckedIShiftL#` 12#)
+                     `orI#` (cont 1# `uncheckedIShiftL#` 6#) `orI#` cont 2#, 3# #)
+       else if isTrue# (avail <# 4#) then (# 0#, 1# #)
+            else (# ((b0 `andI#` 0x07#) `uncheckedIShiftL#` 18#)
+                     `orI#` (cont 1# `uncheckedIShiftL#` 12#)
+                     `orI#` (cont 2# `uncheckedIShiftL#` 6#) `orI#` cont 3#, 4# #)
+{-# INLINE decode #-}
+
+-- | XML 1.0 (5th edition) NameStartChar.
+isNameStartCode :: Int -> Bool
+isNameStartCode c
+  | c < 0x80  = c < 256 && (byteClass (fromIntegral c) .&. cNameStart) /= 0
+  | otherwise =
+         (c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x2FF)
+      || (c >= 0x370 && c <= 0x37D) || (c >= 0x37F && c <= 0x1FFF)
+      || (c >= 0x200C && c <= 0x200D) || (c >= 0x2070 && c <= 0x218F)
+      || (c >= 0x2C00 && c <= 0x2FEF) || (c >= 0x3001 && c <= 0xD7FF)
+      || (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFFD)
+      || (c >= 0x10000 && c <= 0xEFFFF)
+
+-- | XML 1.0 (5th edition) NameChar.
+isNameCharCode :: Int -> Bool
+isNameCharCode c
+  | c < 0x80  = (byteClass (fromIntegral c) .&. cName) /= 0
+  | otherwise = isNameStartCode c || c == 0xB7 || (c >= 0x300 && c <= 0x36F)
+                || (c >= 0x203F && c <= 0x2040)
+
+-- | The XML 1.0 @Char@ production.
+isXmlChar :: Int -> Bool
+isXmlChar c = c == 0x9 || c == 0xA || c == 0xD || (c >= 0x20 && c <= 0xD7FF)
+           || (c >= 0xE000 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0x10FFFF)

@@ -1,0 +1,13 @@
+packages: .
+tests: True
+benchmarks: True
+
+package fast-xml
+  ghc-options: -O2
+
+-- Competitor libraries used only by the benchmark suite may lag behind GHC.
+allow-newer: xeno:*, hexml:*, xml-conduit:*, xml-types:*, xml:*
+
+-- No system libz needed (pulled in transitively by xml-conduit in the benchmarks).
+package zlib
+  flags: +bundled-c-zlib
