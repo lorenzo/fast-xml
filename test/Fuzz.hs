@@ -1,37 +1,38 @@
 {-# LANGUAGE CApiFFI #-}
 {-# LANGUAGE CPP #-}
 
--- | Out-of-bounds read detection. Every input is placed so that it ends
--- exactly where an unreadable page begins: a parser that reads even one byte
--- past the end of its input crashes the test instead of silently reading
--- whatever follows. GHC has no AddressSanitizer; this is the cheap
--- equivalent for reads off the end, the likely mistake in a parser.
---
--- The inputs are the W3C conformance files, cut at many lengths (every
--- length for small files) and with bytes overwritten at random, run through
--- the DOM parser, the compact DOM (including decoding all of its text) and
--- the SAX fold.
+{- | Out-of-bounds read detection. Every input is placed so that it ends
+exactly where an unreadable page begins: a parser that reads even one byte
+past the end of its input crashes the test instead of silently reading
+whatever follows. GHC has no AddressSanitizer; this is the cheap
+equivalent for reads off the end, the likely mistake in a parser.
+
+The inputs are the W3C conformance files, cut at many lengths (every
+length for small files) and with bytes overwritten at random, run through
+the DOM parser, the compact DOM (including decoding all of its text) and
+the SAX fold.
+-}
 module Fuzz (fuzzTests) where
 
 import Control.DeepSeq (rnf)
 import Control.Exception (bracket, evaluate)
 import Control.Monad (filterM, forM_, when)
 import Data.Bits (shiftR, xor)
-import qualified Data.ByteString as B
-import qualified Data.ByteString.Unsafe as BU
+import Data.ByteString qualified as B
+import Data.ByteString.Unsafe qualified as BU
 import Data.List (isSuffixOf)
 import Data.Word (Word8)
 import Foreign.C.Types (CInt (..), CSize (..))
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
-import System.Directory (doesDirectoryExist, listDirectory, doesFileExist)
+import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
 import System.FilePath ((</>))
 import Test.Tasty
 import Test.Tasty.HUnit
 
 import Text.XML.Fast
-import qualified Text.XML.Fast.Compact as C
-import qualified Text.XML.Fast.SAX as SAX
+import Text.XML.Fast.Compact qualified as C
+import Text.XML.Fast.SAX qualified as SAX
 
 #if defined(mingw32_HOST_OS)
 
