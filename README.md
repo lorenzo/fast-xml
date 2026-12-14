@@ -37,7 +37,12 @@ main = do
   `textContentT` return `Text` without validating the UTF-8 again, and
   `toElement` converts to the ordinary DOM.
 * **SAX fold** (`Text.XML.Fast.SAX`): stream events into an accumulator
-  without building a tree. Runs the same checks as the DOM parser.
+  without building a tree. Runs the same checks as the DOM parser. Also with
+  callbacks in IO (`Text.XML.Fast.SAX.IO`), and as a fold over selected
+  elements, each parsed into an `Element`.
+* **Huge files** (`Text.XML.Fast.File`): `mapFile` maps a file into memory
+  instead of reading it, so with SAX or `forEachElement` a document of any
+  size is parsed in a small, constant heap (see [Huge files](#huge-files)).
 * **Full well-formedness checking**: valid UTF-8, legal XML characters
   (including U+FFFE/U+FFFF), XML 1.0 5th-edition `Name` rules (Unicode), tag
   matching, unique attributes, `--` in comments, `]]>` in text, XML
@@ -98,6 +103,50 @@ import qualified Text.XML.Fast.SAX as SAX
 countElements :: B.ByteString -> Either X.XmlError Int
 countElements = SAX.fold SAX.defaultHandler { SAX.onStartElement = \n _ _ -> n + 1 } 0
 ```
+
+### Huge files
+
+Map the file with `mapFile` rather than reading it: the operating system
+loads its pages as the parser reaches them and can drop them again, so the
+file costs address space, not memory. Then use an interface that builds no
+tree for the whole document: SAX, or `forEachElement`, which hands you one
+record at a time as an ordinary `Element`:
+
+```haskell
+import Text.XML.Fast
+import Text.XML.Fast.File (mapFile)
+import qualified Text.XML.Fast.SAX.IO as SAXIO
+
+main :: IO ()
+main = do
+    input <- mapFile "orders.xml"
+    r <- SAXIO.forEachElement (\depth n -> depth == 1 && n == "order") store input
+    either (fail . renderError) pure r
+  where
+    store order = ... -- one <order> element, with everything inside it
+```
+
+On a 6.7 GB file of 40 million records, the heap stayed under 50 KB with
+each of these. The pure SAX fold took 19 s, `SAXIO.fold` 22 s, and
+`forEachElement` (building each record as an `Element`) 31 s.
+
+Things to know:
+
+* The callbacks run while the document is parsed, so they may already have
+  run for the start of a document that turns out to be malformed later.
+  Throw an exception from a callback to stop early.
+* The elements and strings point into the mapped file
+  (see [below](#keeping-strings-after-parsing)): use `copyElement` on what
+  you keep.
+* The whole input is checked to be valid UTF-8 before parsing starts, an
+  extra fast pass over the file. A UTF-16 or ISO-8859-1 file is transcoded
+  to UTF-8 in memory first, which needs memory the size of the file.
+* The entity expansion limit (`optEntityExpansionLimit`, 10 MiB by default)
+  counts every expansion in the document, so a large file that uses entities
+  throughout needs it raised with the `...With` functions.
+* The file must not be truncated while it is mapped (the program would stop
+  with a bus error). Pipes are read into memory, and on Windows `mapFile` is
+  `readFile`.
 
 ### Keeping strings after parsing
 
@@ -224,7 +273,9 @@ a side buffer, without intermediate chunks.
 | `Text.XML.Fast.Render` | `render`, `renderBuilder`, `renderElement`, escaping |
 | `Text.XML.Fast.Query` | navigation helpers |
 | `Text.XML.Fast.Compact` | array-backed DOM: `parse`, `root`, `children`, `name`, `attr`, `textContent`, `textT`, `toElement`, patterns `Element`/`Elem`/`Text`/..., ... |
-| `Text.XML.Fast.SAX` | `Handler`, `fold`, `foldWith` |
+| `Text.XML.Fast.SAX` | `Handler`, `fold`, `foldWith`, `foldElements` |
+| `Text.XML.Fast.SAX.IO` | the same with callbacks in IO, and `forEachElement` |
+| `Text.XML.Fast.File` | `mapFile`: a file mapped into memory, for huge documents |
 | `Text.XML.Fast.Namespace` | `QName`, `resolve`, `resolveElement` |
 
 ## License

@@ -6,21 +6,31 @@ entity processing as the DOM parser.
 countElements :: ByteString -> Either XmlError Int
 countElements = fold defaultHandler { onStartElement = \\n _ _ -> n + 1 } 0
 @
+
+To parse a file too large to read into memory, map it with
+'Text.XML.Fast.File.mapFile'. For callbacks that do IO (writing each
+record to a database, say), see "Text.XML.Fast.SAX.IO".
 -}
 module Text.XML.Fast.SAX (
+    -- * Events
     Handler (..),
     defaultHandler,
     fold,
     foldWith,
+
+    -- * Subtrees
+    -- $subtrees
+    foldElements,
+    foldElementsWith,
 ) where
 
 import Data.ByteString qualified as B
-import Data.List qualified as List
-import FlatParse.Stateful (local)
 
+import FlatParse.Stateful qualified as FP
 import Text.XML.Fast.Internal.Encoding (toUtf8)
-import Text.XML.Fast.Internal.Lexer
-import Text.XML.Fast.Internal.Prolog
+
+import Text.XML.Fast.Internal.Monad (Env, PErr, initialEnv, runTop)
+import Text.XML.Fast.Internal.SAX
 import Text.XML.Fast.Types
 
 {- | Callbacks. The accumulator is forced to WHNF after every event.
@@ -57,94 +67,61 @@ defaultHandler =
         , onProlog = const
         }
 
+-- | Fold over the events of a document, with 'defaultParseOptions'.
 fold :: Handler s -> s -> B.ByteString -> Either XmlError s
 fold = foldWith defaultParseOptions
 
+-- | 'fold' with the given options.
 foldWith :: ParseOptions -> Handler s -> s -> B.ByteString -> Either XmlError s
-foldWith opts h s0 input = toUtf8 input >>= runTop (document h s0) (initialEnv opts)
+foldWith opts h s0 input = toUtf8 input >>= runTop (document (events h) s0) (initialEnv opts)
 {-# INLINE foldWith #-}
 
-document :: Handler s -> s -> P s
-document h s0 = do
-    (pro, env) <- prolog
-    let !s1 = onProlog h s0 pro
-        !s2 = List.foldl' misc s1 (prologBefore pro ++ prologAfter pro)
-    local (const env) do
-        rootOpener
-        !s3 <- element h s2
-        epi <- documentEnd
-        pure $! List.foldl' misc s3 epi
+events :: Handler s -> Events (FP.Parser Env PErr) s
+events h =
+    noEvents
+        { evStart = \s n as -> pure $! onStartElement h s n as
+        , evEnd = \s n -> pure $! onEndElement h s n
+        , evText = \s t -> pure $! onText h s t
+        , evCData = \s t -> pure $! onCData h s t
+        , evComment = \s t -> pure $! onComment h s t
+        , evInstruction = \s i -> pure $! onInstruction h s i
+        , evProlog = \s p -> pure $! onProlog h s p
+        }
+{-# INLINE events #-}
+
+{- $subtrees
+A large document is often a long list of records under the root. Rather
+than reassemble each record from events, you can have it parsed into an
+'Element' and handle one record at a time: only the record being handled
+is in memory, however long the document.
+
+@
+-- the total of the \"price\" attributes of the \<item\> children of the root
+total :: ByteString -> Either XmlError Double
+total = foldElements (\\depth n -> depth == 1 && n == "item") add 0
   where
-    misc s (MiscComment c) = onComment h s c
-    misc s (MiscInstruction i) = onInstruction h s i
-{-# INLINE document #-}
-
-element :: Handler s -> s -> P s
-element h s = do
-    n <- name
-    attrs <- startTagAttrs n
-    empty <- startTagEnd
-    let !s1 = onStartElement h s n attrs
-    if empty
-        then pure $! onEndElement h s1 n
-        else do
-            !s2 <- content h False s1 []
-            endTag n
-            pure $! onEndElement h s2 n
-
-{- | Element content, as the content loop of "Text.XML.Fast.Parser" (which
-explains @entityBody@), calling the handler instead of building nodes.
+    add acc e = acc + maybe 0 (read . BC.unpack) (lookupAttr "price" e)
+@
 -}
-content :: Handler s -> Bool -> s -> [B.ByteString] -> P s
-content h entityBody s0 chunks0 = go s0 chunks0
+
+{- | Fold over the selected elements, each parsed into an 'Element'. The
+function gets the depth of an element (the root is at 0, its children at
+1, and so on) and its name, and selects the elements to parse. A selected
+element is not searched for more: the elements selected are those
+outside one another. Everything else is skipped, though checked as
+thoroughly as by 'Text.XML.Fast.Parser.parse'.
+
+The elements may keep the input alive (see "Text.XML.Fast#memory"): copy
+what you keep from them.
+-}
+foldElements ::
+    (Int -> B.ByteString -> Bool) -> (s -> Element -> s) -> s -> B.ByteString -> Either XmlError s
+foldElements = foldElementsWith defaultParseOptions
+
+-- | 'foldElements' with the given options.
+foldElementsWith ::
+    ParseOptions -> (Int -> B.ByteString -> Bool) -> (s -> Element -> s) -> s -> B.ByteString -> Either XmlError s
+foldElementsWith opts select f s0 input =
+    toUtf8 input >>= runTop (document ev s0) (initialEnv opts)
   where
-    emit s [] = s
-    emit s [t] = onText h s t
-    emit s ts = onText h s (B.concat (reverse ts))
-    go !s chunks = do
-        t <- charData
-        let !chunks' = if B.null t then chunks else t : chunks
-        c <- peekByte
-        case c of
-            0x3C ->
-                markupKind >>= \case
-                    MStartTag -> do
-                        let !s' = emit s chunks'
-                        s'' <- element h s'
-                        go s'' []
-                    MEndTag
-                        | entityBody -> failAt "end tag without matching start tag in entity replacement text"
-                        | otherwise -> pure $! emit s chunks'
-                    MComment -> do
-                        x <- comment
-                        let !s' = emit s chunks'
-                        go (onComment h s' x) []
-                    MCData -> do
-                        x <- cdataSection
-                        let !s' = emit s chunks'
-                        go (onCData h s' x) []
-                    MPI -> do
-                        i <- instruction
-                        let !s' = emit s chunks'
-                        go (onInstruction h s' i) []
-            0x26 ->
-                reference >>= \case
-                    RefCode code -> go s (encodeChar code : chunks')
-                    RefEntity n -> do
-                        (txt, simple) <- lookupGeneral n
-                        if simple
-                            then do
-                                countExpansion (B.length txt)
-                                -- an empty entity adds no text (no empty 'onText' event)
-                                go s (if B.null txt then chunks' else txt : chunks')
-                            else do
-                                let !s0 = emit s chunks'
-                                s' <- withEntityText n txt (content h True s0 [])
-                                go s' []
-            0x0D -> do
-                lf <- lineEnd
-                go s (encodeChar lf : chunks')
-            -1
-                | entityBody -> pure $! emit s chunks'
-                | otherwise -> failAt "unexpected end of input: unclosed element"
-            _ -> failAt "illegal character in content"
+    ev = noEvents{evSelect = select, evSubtree = \s e -> pure $! f s e}

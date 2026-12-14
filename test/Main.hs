@@ -24,6 +24,7 @@ import Text.XML.Fast.SAX qualified as SAX
 import Conformance (conformanceTests)
 import Fuzz (fuzzTests)
 import Patterns (patternTests)
+import Streaming (streamingTests)
 
 main :: IO ()
 main = do
@@ -47,6 +48,7 @@ main = do
             , sax
             , compact
             , patternTests
+            , streamingTests
             , ownership
             , regressions
             , roundTrip

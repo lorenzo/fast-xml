@@ -96,6 +96,8 @@ checkAtGuard guard label bs = do
   evaluate (rnf dom)
   forceCompact compact
   sax <- forceSax input
+  let children1 = SAX.foldElements (\d _ -> d == 1) (\k e -> k + B.length (elementName e)) 0 input
+  evaluate (rnf (either (Left . show) Right children1))
   case (dom, compact) of
     (Right a, Right b) -> when (C.toDocument b /= a) (failure "compact DOM differs")
     (Left _, Right _) -> failure "compact DOM accepted what the DOM rejected"
@@ -107,6 +109,11 @@ checkAtGuard guard label bs = do
     (Left _, Right _) -> failure "SAX accepted what the DOM rejected"
     (Right d, Right n) ->
       when (n /= B.length (textContent (docRoot d))) (failure "SAX text differs from the DOM's")
+  case (dom, children1) of
+    (Left e, Left e') -> when (e /= e') (failure "foldElements error differs")
+    (Right d, Right k) ->
+      when (k /= sum [B.length (elementName c) | c <- children (docRoot d)]) (failure "foldElements differs from the DOM")
+    _ -> failure "foldElements and the DOM disagree on acceptance"
   where
     failure msg = assertFailure (label ++ ": " ++ msg)
 

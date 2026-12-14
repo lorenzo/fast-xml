@@ -62,10 +62,12 @@ library
     Text.XML.Fast.Types
     Text.XML.Fast.Parser
     Text.XML.Fast.SAX
+    Text.XML.Fast.SAX.IO
     Text.XML.Fast.Render
     Text.XML.Fast.Namespace
     Text.XML.Fast.Query
     Text.XML.Fast.Compact
+    Text.XML.Fast.File
   other-modules:
     Text.XML.Fast.Internal.Tables
     Text.XML.Fast.Internal.Prim
@@ -73,6 +75,8 @@ library
     Text.XML.Fast.Internal.Lexer
     Text.XML.Fast.Internal.DTD
     Text.XML.Fast.Internal.Prolog
+    Text.XML.Fast.Internal.DOM
+    Text.XML.Fast.Internal.SAX
     Text.XML.Fast.Internal.Encoding
     Text.XML.Fast.Internal.Text
     Text.XML.Fast.Internal.RawText
@@ -85,6 +89,8 @@ library
     , primitive        >= 0.8 && < 0.10
     , template-haskell >= 2.20 && < 2.26
     , text             >= 2.0 && < 2.2
+  if !os(windows)
+    build-depends:  unix >= 2.8 && < 2.9
   if flag(check-bounds)
     ghc-options:    -fcheck-prim-bounds -fno-omit-yields
 
@@ -93,7 +99,7 @@ test-suite fast-xml-test
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    Conformance, Fuzz, Patterns
+  other-modules:    Conformance, Fuzz, Patterns, Streaming
   ghc-options:      -threaded -Wno-incomplete-uni-patterns -Wno-incomplete-patterns
   build-depends:
       base

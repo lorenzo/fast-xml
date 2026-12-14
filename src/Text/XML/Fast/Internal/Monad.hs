@@ -15,6 +15,7 @@ module Text.XML.Fast.Internal.Monad (
     failAt,
     expect,
     runTop,
+    runTopIO,
     mkError,
 
     -- * Entity expansion
@@ -94,11 +95,19 @@ expect p what = p <|> failAt ("expected " ++ what)
 {-# INLINE expect #-}
 
 -- | Run a parser over a whole buffer, converting errors to 'XmlError'.
-runTop :: P a -> Env -> B.ByteString -> Either XmlError a
+runTop :: FP.Parser Env PErr a -> Env -> B.ByteString -> Either XmlError a
 runTop p env bs = case runParser p env 0 bs of
     OK a _ _ -> Right a
     Fail -> Left (mkError bs 0 "malformed document")
     Err (PErr pos msg) -> Left (mkError bs (B.length bs - pos) msg)
+
+-- | 'runTop' for a parser that runs IO actions.
+runTopIO :: FP.ParserIO Env PErr a -> Env -> B.ByteString -> IO (Either XmlError a)
+runTopIO p env bs =
+    FP.runParserIO p env 0 bs >>= \case
+        OK a _ _ -> pure (Right a)
+        Fail -> pure (Left (mkError bs 0 "malformed document"))
+        Err (PErr pos msg) -> pure (Left (mkError bs (B.length bs - pos) msg))
 
 {- | An error at byte offset @off@ of the (UTF-8) input. Lines end at LF,
 CR or CRLF, as in XML; columns count characters.
