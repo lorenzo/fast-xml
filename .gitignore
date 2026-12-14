@@ -2,3 +2,4 @@ dist-newstyle/
 *.hi
 *.o
 /test/xmlts/
+dist-check/

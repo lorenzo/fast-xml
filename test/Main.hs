@@ -22,13 +22,15 @@ import qualified Text.XML.Fast.SAX as SAX
 import qualified Text.XML.Fast.Compact as C
 
 import Conformance (conformanceTests)
+import Fuzz (fuzzTests)
 
 main :: IO ()
 main = do
   conf <- conformanceTests
+  fuzz <- fuzzTests
   defaultMain $ testGroup "fast-xml"
     [ basics, textTests, attributes, entities, dtd, errors, encodings
-    , namespaces, sax, compact, roundTrip, conf ]
+    , namespaces, sax, compact, roundTrip, conf, fuzz ]
 
 -- | UTF-8 encode (OverloadedStrings ByteString literals truncate to Latin-1).
 u :: String -> B.ByteString

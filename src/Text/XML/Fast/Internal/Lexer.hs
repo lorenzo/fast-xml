@@ -23,7 +23,7 @@ module Text.XML.Fast.Internal.Lexer
   , skipSpaces
   , peekByte
   , peekByteAt
-  , skipUnsafe
+  , skipBytes
   , isSpaceB
     -- * Markup
   , comment
@@ -161,7 +161,7 @@ name = do
   c <- peekByte
   if c >= 0 && c < 0x80
     then if byteClass (fromIntegral c) .&. cNameStart /= 0
-      then byteStringOf (skipUnsafe 1 >> skipNameChars)
+      then byteStringOf (skipBytes 1 >> skipNameChars)
       else failAt "expected a name"
     else if c < 0 then failAt "expected a name, found end of input"
     else byteStringOf do
@@ -185,7 +185,7 @@ checkEF = do
   b <- peekByteAt 2
   if a == 0xBF && (b == 0xBE || b == 0xBF)
     then failAt "illegal character (U+FFFE / U+FFFF)"
-    else skipUnsafe 3
+    else skipBytes 3
 
 -- | A run of raw character data (see 'scanCharData').
 charData :: P B.ByteString
@@ -204,7 +204,7 @@ scanCharData = do
       b <- peekByteAt 2
       if a == 0x5D && b == 0x3E
         then failAt "']]>' is not allowed in character data"
-        else skipUnsafe 1 >> scanCharData
+        else skipBytes 1 >> scanCharData
     0xEF -> checkEF >> scanCharData
     _ -> pure ()
 
@@ -230,13 +230,13 @@ delimited mask what check = go []
       c <- peekByte
       if c == 0x0D
         then do
-          skipUnsafe 1
+          skipBytes 1
           n <- peekByte
-          when (n == 0x0A) (skipUnsafe 1)
+          when (n == 0x0A) (skipBytes 1)
           go ("\n" : chunk : acc)
         else do
           k <- check c
-          skipUnsafe k
+          skipBytes k
           pure $! case acc of
             [] -> chunk
             _  -> B.concat (reverse (chunk : acc))
@@ -261,14 +261,14 @@ comment = delimited cComment "comment" \_ -> do
     then do
       b <- peekByteAt 2
       if b == 0x3E then pure 3 else failAt "'--' is not allowed inside a comment"
-    else skipUnsafe 1 >> pure 0
+    else skipBytes 1 >> pure 0
 
 -- | After @<![CDATA[@.
 cdataSection :: P B.ByteString
 cdataSection = delimited cCData "CDATA section" \_ -> do
   a <- peekByteAt 1
   b <- peekByteAt 2
-  if a == 0x5D && b == 0x3E then pure 3 else skipUnsafe 1 >> pure 0
+  if a == 0x5D && b == 0x3E then pure 3 else skipBytes 1 >> pure 0
 
 -- | After @<?@.
 instruction :: P Instruction
@@ -282,7 +282,7 @@ instruction = do
       skipSpaces
       body <- delimited cPI "processing instruction" \_ -> do
         a <- peekByteAt 1
-        if a == 0x3E then pure 2 else skipUnsafe 1 >> pure 0
+        if a == 0x3E then pure 2 else skipBytes 1 >> pure 0
       pure (Instruction target body)
     else do
       expect $(string "?>") "'?>' or whitespace after processing instruction target"
@@ -296,12 +296,12 @@ markupKind :: P Markup
 markupKind = do
   c <- peekByteAt 1
   case c of
-    0x2F -> skipUnsafe 2 >> pure MEndTag
-    0x3F -> skipUnsafe 2 >> pure MPI
+    0x2F -> skipBytes 2 >> pure MEndTag
+    0x3F -> skipBytes 2 >> pure MPI
     0x21 -> ($(string "<!--") >> pure MComment)
         <|> ($(string "<![CDATA[") >> pure MCData)
         <|> failAt "expected '<!--' or '<![CDATA['"
-    _    -> skipUnsafe 1 >> pure MStartTag
+    _    -> skipBytes 1 >> pure MStartTag
 {-# INLINE markupKind #-}
 
 --------------------------------------------------------------------------------
@@ -316,19 +316,19 @@ data Ref = RefCode {-# UNPACK #-} Int | RefEntity B.ByteString
 -- the general name scanner.
 reference :: P Ref
 reference = do
-  skipUnsafe 1
+  skipBytes 1
   c <- peekByte
   case c of
-    0x23 -> skipUnsafe 1 >> RefCode <$> charRef
+    0x23 -> skipBytes 1 >> RefCode <$> charRef
     0x61 -> do
       b1 <- peekByteAt 1
       b2 <- peekByteAt 2
       b3 <- peekByteAt 3
-      if b1 == 0x6D && b2 == 0x70 && b3 == 0x3B then skipUnsafe 4 >> pure (RefCode 0x26)
+      if b1 == 0x6D && b2 == 0x70 && b3 == 0x3B then skipBytes 4 >> pure (RefCode 0x26)
       else if b1 == 0x70 && b2 == 0x6F && b3 == 0x73
         then do
           b4 <- peekByteAt 4
-          if b4 == 0x3B then skipUnsafe 5 >> pure (RefCode 0x27) else named
+          if b4 == 0x3B then skipBytes 5 >> pure (RefCode 0x27) else named
       else named
     0x6C -> lit2 0x74 0x3C
     0x67 -> lit2 0x74 0x3E
@@ -338,7 +338,7 @@ reference = do
       b3 <- peekByteAt 3
       b4 <- peekByteAt 4
       if b1 == 0x75 && b2 == 0x6F && b3 == 0x74 && b4 == 0x3B
-        then skipUnsafe 5 >> pure (RefCode 0x22) else named
+        then skipBytes 5 >> pure (RefCode 0x22) else named
     _ -> named
   where
     -- @lt;@ and @gt;@: second letter @t@, then @;@
@@ -346,7 +346,7 @@ reference = do
     lit2 t code = do
       b1 <- peekByteAt 1
       b2 <- peekByteAt 2
-      if b1 == t && b2 == 0x3B then skipUnsafe 3 >> pure (RefCode code) else named
+      if b1 == t && b2 == 0x3B then skipBytes 3 >> pure (RefCode code) else named
     named :: P Ref
     named = do
       n <- name
@@ -358,7 +358,7 @@ reference = do
 charRef :: P Int
 charRef = do
   x <- peekByte
-  code <- if x == 0x78 then skipUnsafe 1 >> digits 16 0 False else digits 10 0 False
+  code <- if x == 0x78 then skipBytes 1 >> digits 16 0 False else digits 10 0 False
   expect $(char ';') "';' after character reference"
   unless (isXmlChar code) $
     failAt ("character reference to illegal character #" ++ show code)
@@ -373,7 +373,7 @@ charRef = do
             | otherwise = -1
       if d < 0
         then if seen then pure acc else failAt "expected digits in character reference"
-        else skipUnsafe 1 >> digits base (min 0x110000 (acc * base + d)) True
+        else skipBytes 1 >> digits base (min 0x110000 (acc * base + d)) True
 
 -- | Number of bytes in the UTF-8 encoding of a code point.
 utf8Length :: Int -> Int
@@ -482,11 +482,11 @@ attValue = do
     0x22 -> pure cAttrDQ
     0x27 -> pure cAttrSQ
     _    -> failAt "expected a quoted attribute value"
-  skipUnsafe 1
+  skipBytes 1
   chunk <- byteStringOf (scanAttr mask)
   c <- peekByte
   if c == q
-    then skipUnsafe 1 >> pure chunk
+    then skipBytes 1 >> pure chunk
     else attSlow q mask [chunk]
 {-# INLINE attValue #-}
 
@@ -505,7 +505,7 @@ attSlow term mask acc0 = go acc0
       c <- peekByte
       if c == term
         then do
-          when (term >= 0) (skipUnsafe 1)
+          when (term >= 0) (skipBytes 1)
           pure $! B.concat (reverse acc)
         else case c of
           0x26 -> reference >>= \case
@@ -518,18 +518,18 @@ attSlow term mask acc0 = go acc0
                   v <- withEntityText n t (attSlow (-1) cAttrDQ [])
                   go (v : acc)
           0x0D -> do
-            skipUnsafe 1
+            skipBytes 1
             inEnt <- envInEntity <$> ask
             unless inEnt do
               n <- peekByte
-              when (n == 0x0A) (skipUnsafe 1)
+              when (n == 0x0A) (skipBytes 1)
             go (" " : acc)
-          0x0A -> skipUnsafe 1 >> go (" " : acc)
-          0x09 -> skipUnsafe 1 >> go (" " : acc)
+          0x0A -> skipBytes 1 >> go (" " : acc)
+          0x09 -> skipBytes 1 >> go (" " : acc)
           0x3C -> failAt "'<' is not allowed in attribute values"
           _ | c == 0x22 || c == 0x27 -> do
                 -- the other quote character inside replacement text
-                skipUnsafe 1
+                skipBytes 1
                 more (B.singleton (fromIntegral c) : acc)
             | c < 0x20 -> illegalChar c
             | otherwise -> more acc
@@ -548,8 +548,8 @@ startTagRest ename = do
   attrs <- go []
   env <- ask
   c <- peekByte
-  if c == 0x3E then skipUnsafe 1
-    else expect $(string "/>") "'>' or '/>'" >> skipUnsafe (-1)
+  if c == 0x3E then skipBytes 1
+    else expect $(string "/>") "'>' or '/>'" >> skipBytes (-1)
   pure $! if M.null (envAttLists env) then attrs else applyAttDefs env ename attrs
   where
     go acc = do
@@ -610,8 +610,8 @@ startTagWith onAttr check = go
     end = do
       check
       c <- peekByte
-      if c == 0x3E then skipUnsafe 1
-        else expect $(string "/>") "'>' or '/>'" >> skipUnsafe (-1)
+      if c == 0x3E then skipBytes 1
+        else expect $(string "/>") "'>' or '/>'" >> skipBytes (-1)
 {-# INLINE startTagWith #-}
 
 -- | After 'startTagRest': consume the @>@ of an empty-element tag and return
@@ -619,7 +619,7 @@ startTagWith onAttr check = go
 wasEmptyTag :: P Bool
 wasEmptyTag = do
   c <- peekByte
-  if c == 0x3E then skipUnsafe 1 >> pure True else pure False
+  if c == 0x3E then skipBytes 1 >> pure True else pure False
 {-# INLINE wasEmptyTag #-}
 
 duplicate :: [Attribute] -> Maybe B.ByteString
@@ -734,9 +734,9 @@ quotedRaw :: P B.ByteString
 quotedRaw = do
   q <- peekByte
   unless (q == 0x22 || q == 0x27) (failAt "expected a quoted literal")
-  skipUnsafe 1
+  skipBytes 1
   v <- byteStringOf (skipLit q)
-  skipUnsafe 1
+  skipBytes 1
   pure v
   where
     skipLit q = do
@@ -745,7 +745,7 @@ quotedRaw = do
       else if c < 0 then failAt "unterminated literal"
       else if c == 0xEF then checkEF >> skipLit q
       else if c < 0x20 && not (isSpaceB c) then illegalChar c
-      else skipUnsafe 1 >> skipLit q
+      else skipBytes 1 >> skipLit q
 
 --------------------------------------------------------------------------------
 -- Document type declaration
@@ -763,7 +763,7 @@ doctypeDecl standalone env0 = do
   c <- peekByte
   (subset, env1) <- if c == 0x5B
     then do
-      skipUnsafe 1
+      skipBytes 1
       (raw, st) <- withByteString (intSubset (DtdState env0 True False [])) (\st raw -> pure (raw, st))
       expect $(char ']') "']' at end of internal subset"
       skipSpaces
@@ -796,7 +796,7 @@ intSubset st = do
     0x5D -> pure st
     -1 -> pure st
     0x25 -> do
-      skipUnsafe 1
+      skipBytes 1
       n <- name
       expect $(char ';') "';' after parameter entity reference"
       st <- pure st { dtdSawPERef = True }
@@ -873,7 +873,7 @@ entityDecl st = do
 entityValue :: P B.ByteString
 entityValue = do
   q <- peekByte
-  skipUnsafe 1
+  skipBytes 1
   go q []
   where
     go q acc = do
@@ -881,27 +881,27 @@ entityValue = do
       let !acc' = if B.null chunk then acc else chunk : acc
       c <- peekByte
       case c of
-        _ | c == q -> skipUnsafe 1 >> pure (B.concat (reverse acc'))
+        _ | c == q -> skipBytes 1 >> pure (B.concat (reverse acc'))
         0x26 -> do
           n <- peekByteAt 1
           if n == 0x23
             then do
-              skipUnsafe 2
+              skipBytes 2
               code <- charRef
               go q (encodeChar code : acc')
             else do
               -- general entity references, the predefined ones included,
               -- are bypassed: kept verbatim for expansion at use
               raw <- byteStringOf do
-                skipUnsafe 1
+                skipBytes 1
                 _ <- name
                 expect $(char ';') "';' after entity reference"
               go q (raw : acc')
         0x25 -> failAt "parameter entity references are not allowed within markup declarations in the internal subset"
         0x0D -> do
-          skipUnsafe 1
+          skipBytes 1
           n <- peekByte
-          when (n == 0x0A) (skipUnsafe 1)
+          when (n == 0x0A) (skipBytes 1)
           go q ("\n" : acc')
         -1 -> failAt "unterminated entity value"
         _ -> illegalChar c
@@ -910,7 +910,7 @@ entityValue = do
       if c == q || c == 0x26 || c == 0x25 || c == 0x0D || c < 0 then pure ()
       else if c == 0xEF then checkEF >> scan q
       else if c < 0x20 && c /= 0x09 && c /= 0x0A then pure ()
-      else skipUnsafe 1 >> scan q
+      else skipBytes 1 >> scan q
 
 -- | After @<!ATTLIST@.
 attlistDecl :: DtdState -> P DtdState
@@ -931,7 +931,7 @@ attlistDecl st = do
     go acc = do
       skipSpaces
       c <- peekByte
-      if c == 0x3E then skipUnsafe 1 >> pure (reverse acc) else do
+      if c == 0x3E then skipBytes 1 >> pure (reverse acc) else do
         n <- name
         requireSpace
         cdata <- attType
@@ -950,7 +950,7 @@ attlistDecl st = do
           "NMTOKENS" -> pure False
           "NMTOKEN"  -> pure False
           "NOTATION" -> requireSpace >> enumeration name >> pure False
-          "("        -> skipUnsafe (-1) >> enumeration nmtoken >> pure False
+          "("        -> skipBytes (-1) >> enumeration nmtoken >> pure False
           _          -> failAt "expected an attribute type" |])
     enumeration item = do
       expect $(char '(') "'('"
@@ -994,23 +994,23 @@ elementDecl = do
       skipSpaces
       c <- peekByte
       case c of
-        0x29 -> skipUnsafe 1
+        0x29 -> skipBytes 1
         0x7C -> sepBy 0x7C
         0x2C -> sepBy 0x2C
         _ -> failAt "expected ')', '|' or ',' in content model"
     sepBy sep = do
-      skipUnsafe 1
+      skipBytes 1
       skipSpaces
       cp
       skipSpaces
       c <- peekByte
       if c == sep then sepBy sep
-      else if c == 0x29 then skipUnsafe 1
+      else if c == 0x29 then skipBytes 1
       else failAt "inconsistent or missing separator in content model"
     cp = do
       c <- peekByte
       if c == 0x28
-        then skipUnsafe 1 >> skipSpaces >> children
+        then skipBytes 1 >> skipSpaces >> children
         else () <$ name
       occurrence
     occurrence = $(char '?') <|> $(char '*') <|> $(char '+') <|> pure ()

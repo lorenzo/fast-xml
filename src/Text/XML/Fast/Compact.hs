@@ -205,6 +205,8 @@ endName :: Builder s -> Int -> PS s ()
 endName b i = do
   off <- liftST (readMutVar (bNodes b) >>= \arr -> readPrimArray arr (i + 1))
   len <- liftST (readMutVar (bNodes b) >>= \arr -> readPrimArray arr (i + 2))
+  -- a non-negative offset lies within the input: 'strRef' only stores one
+  -- after checking that (a check here would cost an allocation per end tag)
   if off < 0 then slow off len else do
     let !(I# a) = bBase b + off
         !(I# l) = len
@@ -286,13 +288,13 @@ content b inEnt base = go base
                 entityResult n r
                 go cur
         0x0D -> do
-          skipUnsafe 1
+          skipBytes 1
           inEntity <- envInEntity <$> ask
           if inEntity
             then liftST (textCode b 0x0D) >> go cur
             else do
               n <- peekByte
-              if n == 0x0A then skipUnsafe 1 else pure ()
+              if n == 0x0A then skipBytes 1 else pure ()
               liftST (textCode b 0x0A)
               go cur
         -1 | inEnt && cur == base -> pure ()
@@ -325,9 +327,9 @@ rawRun b start = go
               then countExpansion (B.length txt) >> more (out || not (B.null txt))
               else setPos (Pos here) >> finish' here out
         0x0D -> do
-          skipUnsafe 1
+          skipBytes 1
           n <- peekByte
-          if n == 0x0A then skipUnsafe 1 else pure ()
+          if n == 0x0A then skipBytes 1 else pure ()
           more True
         _ -> finish' here out
     more !out = do
@@ -349,7 +351,11 @@ data Builder s = Builder
     -- (or -1), 2: side buffer bytes used
   , bInput :: B.ByteString
   , bBase  :: Int
-    -- ^ address of the input buffer
+    -- ^ address of the input buffer. Only used to read memory while
+    -- parsing, when it is alive: flatparse's 'runParserST' holds the input
+    -- (through 'Data.ByteString.Unsafe.unsafeUseAsCString') for the whole
+    -- parse, including the parsing of entity replacement text. Outside of
+    -- that it is only used for arithmetic, to tell slices of the input apart.
   }
 
 newBuilder :: B.ByteString -> ST s (Builder s)
@@ -772,7 +778,8 @@ decodeRaw ents src = case BI.unsafeCreateUptoN' (B.length src) fill of
 
 -- | Decode a raw slice into a buffer of at least its length; returns the
 -- number of bytes written, or -1 if it refers to a declared text entity
--- (which can expand: use 'decodeRawPieces').
+-- (which can expand: use 'decodeRawPieces'). Never reads outside the slice
+-- or writes more than its length, whatever the slice holds.
 decodeInto :: B.ByteString -> Ptr Word8 -> IO Int
 decodeInto src dst = BU.unsafeUseAsCString src \csrc -> loop (castPtr csrc) 0 0
   where
@@ -785,7 +792,12 @@ decodeInto src dst = BU.unsafeUseAsCString src \csrc -> loop (castPtr csrc) 0 0
           Just k -> i + k
           Nothing -> len
       | otherwise = let w = at' i in if w == 0x26 || w == 0x0D then i else special (i + 1) lim
-    semi !i = if at' i == 0x3B then i else semi (i + 1)
+    -- the ';' ending the reference at i, or len if there is none (which the
+    -- parser rules out, but the scan does not rely on it)
+    semi !i
+      | i >= len = len
+      | at' i == 0x3B = i
+      | otherwise = semi (i + 1)
     loop :: Ptr Word8 -> Int -> Int -> IO Int
     loop sp !i !o = do
       let !j = special i (i + 32)
@@ -798,7 +810,8 @@ decodeInto src dst = BU.unsafeUseAsCString src \csrc -> loop (castPtr csrc) 0 0
         loop sp (if j + 1 < len && at' (j + 1) == 0x0A then j + 2 else j + 1) (o1 + 1)
       else do
         let !k = semi (j + 1)
-        if at' (j + 1) == 0x23
+        if k >= len then pure (-1)  -- not a reference: leave it to the checked path
+        else if at' (j + 1) == 0x23
           then do
             !n <- writeUtf8 dst o1 (codeAt (j + 2) k)
             loop sp (k + 1) (o1 + n)

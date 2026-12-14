@@ -118,13 +118,13 @@ content inEnt chunks0 = go chunks0
                     rest <- go (maybe [] pure trailing)
                     pure (textNode chunks1 (mid' ++ rest))
         0x0D -> do
-          skipUnsafe 1
+          skipBytes 1
           env <- ask
           if envInEntity env
             then go ("\r" : chunks')
             else do
               n <- peekByte
-              if n == 0x0A then skipUnsafe 1 else pure ()
+              if n == 0x0A then skipBytes 1 else pure ()
               go ("\n" : chunks')
         -1 | inEnt -> pure (textNode chunks' [])
            | otherwise -> failAt "unexpected end of input: unclosed element"

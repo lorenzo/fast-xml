@@ -10,7 +10,7 @@ module Text.XML.Fast.Internal.Prim
   , peekByte
   , peekByteAt
   , matchEndName
-  , skipUnsafe
+  , skipBytes
   , skipNameChars
   , isNameStartCode
   , isNameCharCode
@@ -134,11 +134,21 @@ matchEndName a len = ParserT \_fp !_r eob s n st ->
     _ -> OK# st False s n
 {-# INLINE matchEndName #-}
 
--- | Skip bytes without a bounds check. Only use after 'peekByte' /
--- 'peekByteAt' established that they exist.
-skipUnsafe :: Int -> ParserT st r e ()
-skipUnsafe (I# i) = ParserT \_fp !_r _eob s n st -> OK# st () (plusAddr# s i) n
-{-# INLINE skipUnsafe #-}
+-- | Skip @k@ bytes, which callers have already looked at with 'peekByte' /
+-- 'peekByteAt'. Still checked: it never moves past the end of the input (a
+-- request for more bytes than are left stops at the end, where parsing then
+-- fails), so a mistake in a caller cannot make the scanners read out of
+-- bounds. A negative @k@ steps back over bytes just consumed.
+--
+-- One result constructor, like 'peekByte': a failure branch would make GHC
+-- box the results of the parsers that follow.
+skipBytes :: Int -> ParserT st r e ()
+skipBytes (I# i) = ParserT \_fp !_r eob s n st ->
+  let !s' = case i <=# minusAddr# eob s of
+        1# -> plusAddr# s i
+        _  -> eob
+  in OK# st () s' n
+{-# INLINE skipBytes #-}
 
 -- | Skip XML whitespace (#x20 | #x9 | #xD | #xA). Never fails.
 skipSpaces :: ParserT st r e ()

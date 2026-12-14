@@ -30,6 +30,14 @@ build-type:         Simple
 extra-doc-files:    README.md
 tested-with:        GHC == 9.14.1
 
+flag check-bounds
+  description:
+    Compile the library with bounds checks on array primitives
+    (-fcheck-prim-bounds). For testing: an out-of-bounds array access then
+    stops the program instead of reading or writing the wrong memory.
+  default:     False
+  manual:      True
+
 common shared
   default-language: GHC2021
   ghc-options:      -Wall -Wno-name-shadowing -Wno-unused-do-bind
@@ -71,18 +79,21 @@ library
     , primitive        >= 0.8 && < 0.10
     , template-haskell >= 2.20 && < 2.26
     , text             >= 2.0 && < 2.2
+  if flag(check-bounds)
+    ghc-options:    -fcheck-prim-bounds
 
 test-suite fast-xml-test
   import:           shared
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    Conformance
+  other-modules:    Conformance, Fuzz
   ghc-options:      -threaded -Wno-incomplete-uni-patterns -Wno-incomplete-patterns
   build-depends:
       base
     , bytestring
     , containers
+    , deepseq
     , directory
     , filepath
     , fast-xml
