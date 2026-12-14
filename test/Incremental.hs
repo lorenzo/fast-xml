@@ -168,6 +168,8 @@ incrementalTests = do
                     , ""
                     , "  "
                     , "<a><!-- unterminated </a>"
+                    , "<a/>\r\n\r\n<b/>"
+                    , "<a/>\r\r\n <!-- c -->\r\n x"
                     ]
             , testCase "invalid encoding: offset, line and column" $ do
                 let doc = "<a>\n\xC3\xA9\xC3\xA9\xFF</a>"
@@ -215,6 +217,53 @@ incrementalTests = do
                 B.writeFile path doc
                 r <- withBinaryFile path ReadMode (foldHandle (newParser defaultParseOptions) (\n e -> pure (count n e)) (0 :: Int))
                 r @?= Right 1001
+            , testCase "an end tag with a name longer than the margin, cut anywhere" $ do
+                let nm = BC.replicate 200000 'n'
+                    doc = "<r><" <> nm <> ">x</" <> nm <> "></r>"
+                    Right expected = saxEvents defaultParseOptions doc
+                forM_ [[100000], [200008], [200009], [65536], [300000, 7]] \sizes -> do
+                    streamEvents (newParser defaultParseOptions) (chunksOf sizes doc) @?= (expected, Nothing)
+                    let sel = newSelectingParser defaultParseOptions (\d _ -> d == 1)
+                    snd (streamEvents sel (chunksOf sizes doc)) @?= Nothing
+            , testCase "the events before an error come first, however the input is cut" $ do
+                let recs k = B.concat (replicate k "<rec>data</rec>")
+                    doc = "<r>" <> recs 5000 <> "<bad></r>" <> recs 20000
+                    count sizes = case streamEvents (newParser defaultParseOptions) (chunksOf sizes doc) of
+                        (evs, Just e) -> (length evs, errorMessage e)
+                        (_, Nothing) -> (0, "accepted")
+                -- prolog, start r, 5000 records, start bad
+                mapM_ (\sizes -> count sizes @?= (15003, "mismatched end tag: expected </bad>, found </r>")) [[B.length doc], [1000], [65536], [200000]]
+                -- an encoding error: the events of what decoded before it
+                let bad = "<a>" <> recs 10000 <> "\xFF</a>"
+                case streamEvents (newParser defaultParseOptions) [bad] of
+                    (evs, Just e) -> (length evs, errorMessage e) @?= (30002, "invalid UTF-8 byte sequence")
+                    _ -> assertFailure "accepted"
+            , testCase "a piece of markup is reported as soon as it is complete" $ do
+                let (_, Right p1) = feed (newParser defaultParseOptions) ("<r><rec a=\"" <> BC.replicate 8000 'x')
+                    (evs, Right _) = feed p1 "\"/></r>"
+                map evName evs @?= ["rec", "rec", "r"]
+                -- 6 KB records in 1460-byte segments: each one as soon as its last segment is in
+                let rec i = "<rec n='" <> BC.pack (show i) <> "'>" <> BC.replicate 6000 'v' <> "</rec>"
+                    sel = newSelectingParser defaultParseOptions (\d _ -> d == 1)
+                    feedAll p done (i : is) = do
+                        let go q [] = pure q
+                            go q (c : cs) = case feed q c of
+                                (_, Left e) -> assertFailure (show e) >> pure q
+                                (evs', Right q') -> do
+                                    let got = length [() | EventElement _ <- evs']
+                                    -- only the last segment of a record completes it
+                                    got @?= (if null cs then 1 else 0)
+                                    go q' cs
+                        p' <- go p (chunksOf [1460] (rec (i :: Int)))
+                        feedAll p' (done + 1) is
+                    feedAll _ _ [] = pure ()
+                    (_, Right p0) = feed sel "<root>"
+                feedAll p0 (0 :: Int) [1 .. 50]
+            , testCase "an XML declaration longer than 4096 bytes chooses the encoding" $ do
+                let doc = "<?xml version=\"1.0\"" <> BC.replicate 5000 ' ' <> "encoding=\"iso-8859-1\"?><a>\xE9</a>"
+                    Right expected = saxEvents defaultParseOptions doc
+                forM_ [[1000], [1], [4096], [7, 4000]] \sizes ->
+                    streamEvents (newParser defaultParseOptions) (chunksOf sizes doc) @?= (expected, Nothing)
             , testCase "events come as the input arrives" $ do
                 let (evs1, Right p1) = feed (newParser defaultParseOptions) "<a><b>x</b>"
                     (evs2, Right p2) = feed p1 "<c/>"
@@ -225,6 +274,12 @@ incrementalTests = do
                 evs3 @?= [EventEnd "a"]
                 endOfInput p3 @?= ([], Nothing)
             ]
+
+evName :: Event -> B.ByteString
+evName = \case
+    EventStart n _ -> n
+    EventEnd n -> n
+    _ -> ""
 
 forceEvents :: ([Event], Maybe XmlError) -> (Int, Maybe XmlError)
 forceEvents (evs, r) = let !n = length evs in (n, r)

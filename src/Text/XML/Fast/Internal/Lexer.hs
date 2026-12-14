@@ -650,9 +650,13 @@ endTag n = do
             actual <- name <|> pure ""
             -- the right name, followed by something else than '>'
             when (actual == n) endTagTail
+            -- cut off by the end of the input: report it there, where more
+            -- input would have made the difference
+            Pos here <- getPos
+            atEnd <- (< 0) <$> peekByte
             err
                 ( PErr
-                    start
+                    (if atEnd && actual `B.isPrefixOf` n then here else start)
                     ( "mismatched end tag: expected </"
                         ++ BC.unpack n
                         ++ ">, found </"

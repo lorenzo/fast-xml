@@ -107,11 +107,15 @@ data Parser = Parser
     , pEnv :: Env
     , pCount :: Int
     -- ^ bytes expanded so far (flatparse's state)
+    , pCredit :: Int
+    -- ^ bytes of an unfinished piece of input that may still be parsed again (see 'feedWith')
     }
 
 data Decoder
-    = -- | waiting for enough of the start to choose the codec: the bytes so far, most recent first
-      Detecting [B.ByteString] Int
+    = {- | waiting for enough of the start to choose the codec: the bytes so
+      far, most recent first, how many, and the first few of them
+      -}
+      Detecting [B.ByteString] Int B.ByteString
     | -- | the codec, and the bytes of a split character, at this input offset
       Decoding Codec B.ByteString Int
 
@@ -140,7 +144,7 @@ newSelectingParser opts sel =
     Parser
         { pOpts = opts
         , pSelect = sel
-        , pDecoder = Detecting [] 0
+        , pDecoder = Detecting [] 0 B.empty
         , pReceived = 0
         , pBuf = B.empty
         , pPending = []
@@ -149,11 +153,14 @@ newSelectingParser opts sel =
         , pPhase = PProlog
         , pEnv = initialEnv opts 0
         , pCount = 0
+        , pCredit = 0
         }
 
 {- | Give the parser the next piece of input, of any size. Returns the
 events it completes, and the parser to continue with, or the error found
-(after the events before it).
+(after the events before it). An error in markup that reaches the end of
+the input so far is reported once more input (or 'endOfInput') shows it
+is not just unfinished.
 -}
 feed :: Parser -> B.ByteString -> ([Event], Either XmlError Parser)
 feed p chunk = case feedWith (flip (:)) [] p chunk of
@@ -167,17 +174,32 @@ feedWith :: (s -> Event -> s) -> s -> Parser -> B.ByteString -> (s, Either XmlEr
 feedWith f s0 p0 chunk
     | B.null chunk = (s0, Right p0)
     | otherwise = case decoded of
-        Left e -> (s0, Left e)
-        Right p'
-            -- parse once the new input is as long as the unfinished
+        -- an encoding error: first the events of what decoded before it
+        (p', Just e) -> case run f s0 False p' of
+            (s, Left e') -> (s, Left e')
+            (s, Right _) -> (s, Left e)
+        (p', Nothing)
+            -- parse again once the new input is as long as the unfinished
             -- part, so that a long piece of markup or text is scanned a
             -- bounded number of times, not once per chunk
-            | pPendingLen p' >= B.length (pBuf p') || B.length (pBuf p') <= 4096 -> run f s0 False p'
+            | B.length old <= 4096 || new >= B.length old -> run f s0 False p'
+            -- or sooner, if what arrived may finish it, while there is credit
+            -- for it (eight bytes per byte received): a finished piece is then
+            -- reported without waiting for more input, and the rescans still
+            -- cost at most eight times the input
+            | pCredit p' >= cost && any mayFinish (pPending p') -> run f s0 False p'{pCredit = pCredit p' - cost}
             | otherwise -> (s0, Right p')
+          where
+            old = pBuf p'
+            new = pPendingLen p'
+            cost = B.length old + new
   where
-    p = p0{pReceived = pReceived p0 + B.length chunk}
+    mayFinish b = B.elem 0x3E b || B.elem 0x3C b
+    p = p0{pReceived = pReceived p0 + B.length chunk, pCredit = pCredit p0 + 8 * B.length chunk}
     decoded = case pDecoder p of
-        Detecting raw n -> decode False p{pDecoder = Detecting (chunk : raw) (n + B.length chunk)}
+        Detecting raw n hd ->
+            let hd' = if B.length hd < 16 then B.take 16 (hd <> chunk) else hd
+             in decode False p{pDecoder = Detecting (chunk : raw) (n + B.length chunk) hd'}
         Decoding{} -> push chunk p
 {-# INLINE feedWith #-}
 
@@ -191,53 +213,67 @@ endOfInput p = case endOfInputWith (flip (:)) [] p of
 -- | 'endOfInput', folding over the events (see 'feedWith').
 endOfInputWith :: (s -> Event -> s) -> s -> Parser -> (s, Maybe XmlError)
 endOfInputWith f s0 p0 = case decode True p0 of
-    Left e -> (s0, Just e)
-    Right p -> case run f s0 True p of
+    (p, Just e) -> case run f s0 False p of
+        (s, Left e') -> (s, Just e')
+        (s, Right _) -> (s, Just e)
+    (p, Nothing) -> case run f s0 True p of
         (s, Left e) -> (s, Just e)
         (s, Right _) -> (s, Nothing)
 {-# INLINE endOfInputWith #-}
 
 {- | Choose the codec once enough of the start has arrived (or the input
 ended), and decode what arrived so far. At the end of the input, check
-that no split character is left.
+that no split character is left. An error comes with the parser holding
+what decoded before it.
 -}
-decode :: Bool -> Parser -> Either XmlError Parser
+decode :: Bool -> Parser -> (Parser, Maybe XmlError)
 decode atEnd p = case pDecoder p of
-    Detecting raw n
-        | atEnd || n >= 4096 || any (B.elem 0x3E) raw -> do
+    Detecting raw n hd
+        -- a @>@ ends the XML declaration, which may name the encoding: the
+        -- older chunks had none
+        | atEnd || newestHas raw || (n >= 4096 && not (declaration hd)) ->
             let bytes = B.concat (reverse raw)
-            (bom, codec) <- either (Left . relocate) Right (detect bytes)
-            let p' = p{pDecoder = Decoding codec B.empty bom, pTrack = Track bom 0 0}
-            p'' <- push (B.drop bom bytes) p'
-            if atEnd then flush p'' else pure p''
-        | otherwise -> pure p
-    Decoding{}
-        | atEnd -> flush p
-        | otherwise -> pure p
+             in case detect bytes of
+                    Left e -> (p, Just (relocate e))
+                    Right (bom, codec) ->
+                        let p' = p{pDecoder = Decoding codec B.empty bom, pTrack = Track bom 0 0}
+                         in case push (B.drop bom bytes) p' of
+                                (p'', Nothing) | atEnd -> flush p''
+                                r -> r
+    Decoding{} | atEnd -> flush p
+    _ -> (p, Nothing)
   where
     -- an error choosing the codec is at the start of the input
     relocate e = e{errorOffset = 0, errorLine = 1, errorColumn = 1}
+    newestHas (x : _) = B.elem 0x3E x
+    newestHas [] = False
+    -- the input starts with an XML declaration (after a byte order mark)
+    declaration hd =
+        let unBom b = foldr (\m r -> maybe r Just (B.stripPrefix m b)) Nothing ["\xEF\xBB\xBF", "\xFF\xFE", "\xFE\xFF"]
+            b' = maybe hd id (unBom hd)
+         in any (`B.isPrefixOf` b') ["<?xml", "<\0?\0x\0", "\0<\0?\0x"]
 
 -- | Decode raw input with the codec chosen, and add it to the pending UTF-8.
-push :: B.ByteString -> Parser -> Either XmlError Parser
+push :: B.ByteString -> Parser -> (Parser, Maybe XmlError)
 push raw p = case pDecoder p of
-    Detecting{} -> pure p
+    Detecting{} -> (p, Nothing)
     Decoding codec carry off -> case decodeChunk codec off carry raw of
         Right (pieces, carry') ->
             let used = B.length carry + B.length raw - B.length carry'
-             in pure
-                    p
-                        { pDecoder = Decoding codec carry' (off + used)
-                        , pPending = reverse pieces ++ pPending p
-                        , pPendingLen = pPendingLen p + sum (map B.length pieces)
-                        }
-        Left (before, at, msg) -> Left (errorAtEnd p before at msg)
+             in (add pieces p{pDecoder = Decoding codec carry' (off + used)}, Nothing)
+        Left (before, at, msg) -> (add [before] p, Just (errorAtEnd p before at msg))
+  where
+    add pieces q =
+        q
+            { pPending = reverse (filter (not . B.null) pieces) ++ pPending q
+            , pPendingLen = pPendingLen q + sum (map B.length pieces)
+            }
 
 -- | At the end of the input: the bytes carried over must be complete.
-flush :: Parser -> Either XmlError Parser
+flush :: Parser -> (Parser, Maybe XmlError)
 flush p = case pDecoder p of
-    Decoding codec carry off | Just (at, msg) <- flushCarry codec off carry -> Left (errorAtEnd p B.empty at msg)
-    _ -> pure p
+    Decoding codec carry off | Just (at, msg) <- flushCarry codec off carry -> (p, Just (errorAtEnd p B.empty at msg))
+    _ -> (p, Nothing)
 
 {- | An error in decoding, at input offset @at@, after all the UTF-8 decoded
 so far and @before@: its line and column are those of the end of that.
@@ -369,16 +405,23 @@ run f s0 atEnd p0 = loop (pPhase p0) env0 (pCount p0) 0 s0
                     Bad e -> failWith acc e
                     _ -> stop phase env count i acc
         PContent stack depth ->
-            case runParser (contentLoop f atEnd sel events buf stack depth acc) env count (BU.unsafeDrop i buf) of
+            case runParser (contentLoop f atEnd sel events stack depth acc) env count (BU.unsafeDrop i buf) of
                 OK (Stopped stack' depth' acc') count' rest ->
                     stop (PContent stack' depth') env count' (len - B.length rest) acc'
                 OK (Closed acc') count' rest -> loop PEpilogue env count' (len - B.length rest) acc'
+                OK (Failed acc' (PErr pos msg)) _ _ -> failWith acc' (errAt (len - pos) msg)
                 Fail -> failWith acc (errAt i "malformed document")
                 Err (PErr pos msg) -> failWith acc (errAt (len - pos) msg)
         PEpilogue ->
             let j = skipWhite i
              in if
-                    | j >= len -> if atEnd then (acc, Right p0) else stop phase env count j acc
+                    | j >= len ->
+                        if
+                            | atEnd -> (acc, Right p0)
+                            -- an LF may follow in the next chunk: the CR is
+                            -- not a line end of its own
+                            | j > i && BU.unsafeIndex buf (j - 1) == 0x0D -> stop phase env count (j - 1) acc
+                            | otherwise -> stop phase env count j acc
                     | BU.unsafeIndex buf j /= 0x3C -> failWith acc (errAt j afterRoot)
                     | j + 1 >= len -> needMore j
                     | BU.unsafeIndex buf (j + 1) == 0x3F ->
@@ -410,6 +453,8 @@ data Stopped s
       Stopped [B.ByteString] Int s
     | -- | after the end of the root element
       Closed s
+    | -- | at an error, after the events before it
+      Failed s PErr
 
 -- | What a piece of markup in content was.
 data Tok
@@ -417,8 +462,6 @@ data Tok
     | TEnd
     | TElement Element
     | TEvent Event
-    | -- | it does not end in the buffer
-      TStop
 
 {- | The content of the document, from the root's start tag (with no open
 elements) or from where the last run stopped, as one parser over the
@@ -431,12 +474,11 @@ contentLoop ::
     Bool ->
     (Int -> B.ByteString -> Bool) ->
     Events (FP.Parser Env PErr) s ->
-    B.ByteString ->
     [B.ByteString] ->
     Int ->
     s ->
     FP.Parser Env PErr (Stopped s)
-contentLoop f atEnd sel events _buf stack0 depth0 acc0 = loop stack0 depth0 0 acc0
+contentLoop f atEnd sel events stack0 depth0 acc0 = loop stack0 depth0 0 acc0
   where
     -- @fresh@: how many of the open elements were opened in this run; their
     -- names are slices of this buffer, copied if the run stops with them
@@ -455,15 +497,14 @@ contentLoop f atEnd sel events _buf stack0 depth0 acc0 = loop stack0 depth0 0 ac
                         TElement e -> next stack depth fresh (f acc (EventElement e))
                         TEnd -> case stack of
                             top : rest -> next rest (depth - 1) (max 0 (fresh - 1)) (f acc (EventEnd top))
-                            [] -> failAt "end tag without start tag"
+                            [] -> pure (Closed acc) -- not made without an open element
                         TEvent e -> loop stack depth fresh (f acc e)
-                        TStop -> suspend stack depth fresh acc
                     )
                     (malformed stack depth fresh acc)
                     (truncated stack depth fresh acc)
             | c < 0 ->
                 if atEnd
-                    then failAt "unexpected end of input: unclosed element"
+                    then FP.getPos >>= \(FP.Pos here) -> failed acc here "unexpected end of input: unclosed element"
                     else suspend stack depth fresh acc
             | otherwise -> do
                 FP.Pos start <- FP.getPos
@@ -487,7 +528,8 @@ contentLoop f atEnd sel events _buf stack0 depth0 acc0 = loop stack0 depth0 0 ac
     -- buffer may be due to the input ending there
     truncated stack depth fresh acc e@(PErr pos _)
         | not atEnd && pos <= margin = suspend stack depth fresh acc
-        | otherwise = FP.err e
+        | otherwise = pure (Failed acc e)
+    failed acc here msg = pure (Failed acc (PErr here msg))
     malformed stack depth fresh acc = do
         FP.Pos here <- FP.getPos
         truncated stack depth fresh acc (PErr here "malformed document")
@@ -497,7 +539,7 @@ contentLoop f atEnd sel events _buf stack0 depth0 acc0 = loop stack0 depth0 0 ac
 
     copyFresh :: Int -> [B.ByteString] -> [B.ByteString]
     copyFresh 0 st = st
-    copyFresh k (x : xs) = let !x' = B.copy x in x' : copyFresh (k - 1) xs
+    copyFresh k (x : xs) = let !x' = B.copy x; !xs' = copyFresh (k - 1) xs in x' : xs'
     copyFresh _ [] = []
 
     markup :: [B.ByteString] -> Int -> FP.Parser Env PErr Tok

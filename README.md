@@ -213,8 +213,10 @@ With streamly: `elements sel :: Stream m ByteString -> Stream m Element`, the sa
 * Through the adapters, on a 97 MB file of 600,000 records: every event took 265 ms with
   `foldLazy`, 331 ms through streamly and 381 ms through conduit. Selecting the records took
   about 230 ms with either.
-* Events are reported before the rest of the document is checked, and their strings are
-  slices of the chunks: the first two huge-file caveats apply.
+* Events are reported before the rest of the document is checked, and their strings share
+  the input's buffers: the first two huge-file caveats apply.
+* A malformed piece of markup near the end of the input received so far is reported once
+  more input arrives (or at `endOfInput`), as more input could have completed it.
 * For a malformed document, the error can differ from the one the other parsers report: they
   check the encoding of the whole input first, while the stream reports whichever problem
   comes first. On the W3C test files, mutated, both reject the same inputs, and 99.5% of the
