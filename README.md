@@ -290,6 +290,9 @@ rootNamespace doc = qnNamespace . neName <$> resolve doc
 * **Non-validating:** the external DTD subset and external entities are skipped, as the spec
   allows. An undeclared entity is an error unless §4.1 says otherwise, and is then skipped,
   as expat does. XML 1.1 is not supported.
+* **Undeclared entities from a table:** for documents that use entities without declaring
+  them, such as HTML's `&nbsp;`, give their text in `optExtraEntities`:
+  `parseWith defaultParseOptions{optExtraEntities = M.fromList [("nbsp", "\xC2\xA0")]}`.
 
 ## Safety limits
 

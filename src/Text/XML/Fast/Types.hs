@@ -37,6 +37,7 @@ import Control.Exception (Exception (..))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Unsafe qualified as BU
+import Data.Map.Strict qualified as M
 import GHC.Generics (Generic)
 
 -- | A complete XML document.
@@ -239,6 +240,17 @@ data ParseOptions = ParseOptions
     but declarations are ignored, so only the predefined entities are
     available. Default: 'True'.
     -}
+    , optExtraEntities :: M.Map ByteString ByteString
+    {- ^ Replacement text for general entities that the document uses but
+    does not declare, by name: for example the HTML entities (@nbsp@,
+    @eacute@, ...) for documents that use them without a DTD. The text is
+    inserted as character data, as it is: it is not parsed for markup or
+    references (in attribute values, its tabs and line ends become spaces,
+    as for declared entities). It must be valid UTF-8 made of characters
+    legal in XML; it is not checked. Entities the document declares, and
+    the five predefined ones, take precedence. Expansions count towards
+    'optEntityExpansionLimit'. Default: empty.
+    -}
     }
     deriving (Eq, Show, Generic, NFData)
 
@@ -249,4 +261,5 @@ defaultParseOptions =
         , optEntityExpansionRatio = 5
         , optEntityDepthLimit = 64
         , optProcessDoctype = True
+        , optExtraEntities = M.empty
         }

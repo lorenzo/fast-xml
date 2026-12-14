@@ -486,9 +486,11 @@ be reused.
 -}
 prepareDecls :: Builder s -> Env -> ST s Env
 prepareDecls b env
-    | M.null (envEntities env) && M.null (envAttLists env) = pure env
+    | M.null (envEntities env) && M.null (envAttLists env) && M.null extra = pure env{envPlain = extra}
     | otherwise = do
-        let plain = M.mapMaybe (\case InternalEntity t True -> Just t; _ -> Nothing) (envEntities env)
+        let declared = M.mapMaybe (\case InternalEntity t True -> Just t; _ -> Nothing) (envEntities env)
+            -- the extra entities the document does not declare (see 'lookupGeneral')
+            plain = M.union declared (M.difference extra (envEntities env))
             strs = [x | al <- M.elems (envAttLists env), Attribute n v <- toList (alDefaults al), x <- [n, v]]
             store known x
                 | B.null x || inputSlice b x || M.member (addressKey x) known = pure known
@@ -497,6 +499,8 @@ prepareDecls b env
                     pure (M.insert (addressKey x) ref known)
         stored <- foldM store M.empty strs
         pure env{envPlain = plain, envStored = stored}
+  where
+    extra = optExtraEntities (envOpts env)
 
 addressKey :: B.ByteString -> (Int, Int)
 addressKey (BI.BS fp len) = (unsafeForeignPtrToPtr fp `minusPtr` nullPtr, len)

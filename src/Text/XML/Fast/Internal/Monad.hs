@@ -191,7 +191,9 @@ lookupGeneral n = do
     env <- ask
     case M.lookup n (envEntities env) of
         Just (InternalEntity t simple) -> pure (t, simple)
-        Nothing | envLaxUndeclared env -> pure (B.empty, True)
+        Nothing
+            | Just t <- M.lookup n (optExtraEntities (envOpts env)) -> pure (t, True)
+            | envLaxUndeclared env -> pure (B.empty, True)
         Just ExternalEntity -> failAt ("reference to external entity '" ++ BC.unpack n ++ "' (external entities are not loaded)")
         Just UnparsedEntity -> failAt ("reference to unparsed entity '" ++ BC.unpack n ++ "'")
         Nothing -> failAt ("undeclared entity '" ++ BC.unpack n ++ "'")

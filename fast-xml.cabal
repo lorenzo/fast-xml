@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               fast-xml
-version:            0.1.0.1
+version:            0.2.0.0
 synopsis:           A fast, complete, well-formedness-checking XML 1.0 parser built on flatparse
 description:
   A fast, complete, non-validating XML 1.0 parser for strict 'ByteString'
@@ -122,7 +122,7 @@ test-suite fast-xml-test
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    Conformance, Fuzz, Incremental, Patterns, Review, Streaming
+  other-modules:    Conformance, ExtraEntities, Fuzz, Incremental, Patterns, Review, Streaming
   ghc-options:      -threaded -Wno-incomplete-uni-patterns -Wno-incomplete-patterns
   build-depends:
       base < 5

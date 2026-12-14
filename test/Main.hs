@@ -22,6 +22,7 @@ import Text.XML.Fast.Namespace
 import Text.XML.Fast.SAX qualified as SAX
 
 import Conformance (conformanceTests)
+import ExtraEntities (extraEntityTests)
 import Fuzz (fuzzTests)
 import Incremental (incrementalTests)
 import Patterns (patternTests)
@@ -44,6 +45,7 @@ main = do
             , textTests
             , attributes
             , entities
+            , extraEntityTests
             , dtd
             , errors
             , encodings
