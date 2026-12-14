@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               fast-xml
-version:            0.1.0.0
+version:            0.1.0.1
 synopsis:           A fast, complete, well-formedness-checking XML 1.0 parser built on flatparse
 description:
   A fast, complete, non-validating XML 1.0 parser for strict 'ByteString'
