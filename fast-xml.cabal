@@ -106,6 +106,34 @@ test-suite fast-xml-test
     , tasty-quickcheck >= 0.10
     , text
 
+-- Checks on the optimised Core of the hot paths (no allocation, no type
+-- class dictionaries), made when this suite is compiled. It builds the
+-- library's sources itself, so that it can reach the internal modules.
+test-suite fast-xml-inspection
+  import:           shared
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   src test/inspection
+  main-is:          Main.hs
+  ghc-options:      -O2 -fplugin=Test.Inspection.Plugin
+  other-modules:
+    Text.XML.Fast.Types
+    Text.XML.Fast.Internal.Tables
+    Text.XML.Fast.Internal.Prim
+    Text.XML.Fast.Internal.Monad
+    Text.XML.Fast.Internal.Lexer
+    Text.XML.Fast.Internal.RawText
+    Text.XML.Fast.Internal.Text
+  build-depends:
+      base
+    , bytestring
+    , containers
+    , deepseq
+    , flatparse
+    , primitive
+    , template-haskell
+    , text
+    , inspection-testing >= 0.5 && < 0.7
+
 benchmark fast-xml-bench
   import:           shared
   type:             exitcode-stdio-1.0
