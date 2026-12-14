@@ -421,6 +421,41 @@ compact =
                 C.textContent r @?= "onetwotail"
                 length (C.descendants r) @?= 3
                 map C.kind (C.children r) @?= [C.ElementNode, C.ElementNode, C.ElementNode, C.TextNode]
+            , testCase "patterns take nodes apart like the conversion to the DOM" $ do
+                let docs =
+                        [ "<a x='1' y='&amp;'>t&#233;<b/><!--c--><?p d?><![CDATA[x]]><b>u\r\n<c/></b>v</a>"
+                        , "<!DOCTYPE a [<!ENTITY e '<b k=\"v\"/>t<c/>'>]><a>x&e;&amp;<d/>&e;</a>"
+                        , "<a/>"
+                        ]
+                    -- total without a wildcard: checks the COMPLETE pragmas
+                    viaPatterns :: C.Node -> Node
+                    viaPatterns = \case
+                        C.Element n as cs -> NodeElement (Element n as (map viaPatterns cs))
+                        C.Text t -> NodeText t
+                        C.CData t -> NodeCData t
+                        C.Comment t -> NodeComment t
+                        C.Instruction t c -> NodeInstruction (Instruction t c)
+                    elementNames :: C.Node -> [B.ByteString]
+                    elementNames = \case
+                        C.Elem n _ es -> n : concatMap elementNames es
+                        C.Text _ -> []
+                        C.CData _ -> []
+                        C.Comment _ -> []
+                        C.Instruction _ _ -> []
+                mapM_
+                    ( \doc -> do
+                        let Right d = C.parse doc
+                            r = C.root d
+                        viaPatterns r @?= C.toNode r
+                        elementNames r @?= map C.name (filter C.isElement (r : C.descendants r))
+                    )
+                    docs
+            , testCase "the patterns example in the module docs" $ do
+                let prices :: C.Node -> [B.ByteString]
+                    prices (C.Elem "book" _ es) = [t | C.Element "price" _ [C.Text t] <- es]
+                    prices _ = []
+                    Right d = C.parse "<shop><book>\n <title>A</title>\n <price>10</price>\n</book><book><price>2&#48;</price></book></shop>"
+                concatMap prices (C.childElements (C.root d)) @?= ["10", "20"]
             , testCase "childElements is children without the other nodes" $ do
                 let docs =
                         [ "<a>t<b/><!--c--><?p d?><![CDATA[x]]><b>u<c/></b>v</a>"

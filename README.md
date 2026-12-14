@@ -76,6 +76,18 @@ prices input = do
   pure [ C.textContent p | b <- C.childElements (C.root doc), Just p <- [C.child "price" b] ]
 ```
 
+Nodes can also be taken apart with read-only pattern synonyms. A match
+computes only the fields it binds, so they cost no more than the accessors:
+
+```haskell
+bookPrices :: C.Node -> [B.ByteString]
+bookPrices (C.Elem "book" _ es) = [t | C.Element "price" _ [C.Text t] <- es]
+bookPrices _ = []
+```
+
+`Element` binds all children and `Elem` only the child elements. The other
+patterns are `Text`, `CData`, `Comment` and `Instruction`.
+
 ### SAX example
 
 ```haskell
@@ -209,7 +221,7 @@ a side buffer, without intermediate chunks.
 | `Text.XML.Fast.Parser` | `parse`, `parseWith`, `parseElement` |
 | `Text.XML.Fast.Render` | `render`, `renderBuilder`, `renderElement`, escaping |
 | `Text.XML.Fast.Query` | navigation helpers |
-| `Text.XML.Fast.Compact` | array-backed DOM: `parse`, `root`, `children`, `name`, `attr`, `textContent`, `textT`, `toElement`, ... |
+| `Text.XML.Fast.Compact` | array-backed DOM: `parse`, `root`, `children`, `name`, `attr`, `textContent`, `textT`, `toElement`, patterns `Element`/`Elem`/`Text`/..., ... |
 | `Text.XML.Fast.SAX` | `Handler`, `fold`, `foldWith` |
 | `Text.XML.Fast.Namespace` | `QName`, `resolve`, `resolveElement` |
 

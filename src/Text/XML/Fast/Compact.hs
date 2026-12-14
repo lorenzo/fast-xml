@@ -1,5 +1,6 @@
 {-# LANGUAGE MultiWayIf #-}
 {-# LANGUAGE PatternSynonyms #-}
+{-# LANGUAGE ViewPatterns #-}
 
 {- | A compact, array-backed DOM.
 
@@ -67,6 +68,15 @@ module Text.XML.Fast.Compact (
     textContent,
     textContentT,
 
+    -- * Pattern matching
+    -- $patterns
+    pattern Element,
+    pattern Elem,
+    pattern Text,
+    pattern CData,
+    pattern Comment,
+    pattern Instruction,
+
     -- * Conversion
     toElement,
     toNode,
@@ -112,7 +122,7 @@ import Text.XML.Fast.Internal.Prolog (documentEnd, rootOpener)
 import Text.XML.Fast.Internal.Prolog qualified as Prolog
 import Text.XML.Fast.Internal.RawText (decodeInto, decodeRaw)
 import Text.XML.Fast.Internal.Text (utf8Text)
-import Text.XML.Fast.Types hiding (Document (..), Node (..))
+import Text.XML.Fast.Types hiding (Document (..), Element (..), Instruction (..), Node (..))
 import Text.XML.Fast.Types qualified as DOM
 
 --------------------------------------------------------------------------------
@@ -650,8 +660,8 @@ emitString b tag s = do
     writePrimArray arr (i + 2) (B.length s)
     noText b
 
-emitPI :: Builder s -> Instruction -> ST s ()
-emitPI b (Instruction t d) = do
+emitPI :: Builder s -> DOM.Instruction -> ST s ()
+emitPI b (DOM.Instruction t d) = do
     o1 <- strRef b t
     o2 <- strRef b d
     (arr, i) <- reserve b 5
@@ -1035,8 +1045,75 @@ textContentT :: Node -> T.Text
 textContentT = utf8Text . textContent
 
 -- | Convert to the ordinary DOM. Only valid for element nodes.
-toElement :: Node -> Element
-toElement nd = Element (name nd) (attributes nd) (map toNode (children nd))
+toElement :: Node -> DOM.Element
+toElement nd = DOM.Element (name nd) (attributes nd) (map toNode (children nd))
+
+{- $patterns
+Read-only patterns for taking nodes apart, as with the ordinary DOM's
+constructors (they cannot build nodes: a 'Node' is a position in the
+document's array). They are views over the accessors, and each field is
+computed only if the match uses it: matching @'Element' n _ _@ costs a
+tag check and a slice of the input for the name, and text that contains
+references is decoded only if the match binds it.
+
+@
+prices :: C.Node -> [ByteString]
+prices (C.Elem \"book\" _ es) = [t | C.Element \"price\" _ [C.Text t] <- es]
+prices _ = []
+@
+
+'Element' lists all children ('children'), 'Elem' only the child
+elements ('childElements'), so that whitespace between elements does not
+get in the way of list patterns. The patterns clash with the ordinary
+DOM's constructors: import this module qualified.
+-}
+
+{- | What a node is, for the patterns. Lazy fields: a match computes only
+the fields it uses.
+-}
+data View
+    = -- name, attributes, children, child elements
+      ViewElement ~B.ByteString ~[Attribute] ~[Node] ~[Node]
+    | ViewText ~B.ByteString
+    | ViewCData ~B.ByteString
+    | ViewComment ~B.ByteString
+    | ViewInstruction ~B.ByteString ~B.ByteString
+
+view :: Node -> View
+view nd = case kind nd of
+    ElementNode -> ViewElement (name nd) (attributes nd) (children nd) (childElements nd)
+    TextNode -> ViewText (text nd)
+    CDataNode -> ViewCData (text nd)
+    CommentNode -> ViewComment (text nd)
+    InstructionNode -> ViewInstruction (name nd) (text nd)
+{-# INLINE view #-}
+
+-- | An element: its name, attributes and all children.
+pattern Element :: B.ByteString -> [Attribute] -> [Node] -> Node
+pattern Element n as cs <- (view -> ViewElement n as cs _)
+
+-- | An element: its name, attributes and child elements only.
+pattern Elem :: B.ByteString -> [Attribute] -> [Node] -> Node
+pattern Elem n as es <- (view -> ViewElement n as _ es)
+
+-- | A text node, decoded.
+pattern Text :: B.ByteString -> Node
+pattern Text t <- (view -> ViewText t)
+
+-- | A CDATA section's content.
+pattern CData :: B.ByteString -> Node
+pattern CData t <- (view -> ViewCData t)
+
+-- | A comment's content.
+pattern Comment :: B.ByteString -> Node
+pattern Comment t <- (view -> ViewComment t)
+
+-- | A processing instruction: its target and data.
+pattern Instruction :: B.ByteString -> B.ByteString -> Node
+pattern Instruction target content <- (view -> ViewInstruction target content)
+
+{-# COMPLETE Element, Text, CData, Comment, Instruction #-}
+{-# COMPLETE Elem, Text, CData, Comment, Instruction #-}
 
 toNode :: Node -> DOM.Node
 toNode nd = case kind nd of
@@ -1044,7 +1121,7 @@ toNode nd = case kind nd of
     TextNode -> DOM.NodeText (text nd)
     CDataNode -> DOM.NodeCData (text nd)
     CommentNode -> DOM.NodeComment (text nd)
-    InstructionNode -> DOM.NodeInstruction (Instruction (name nd) (text nd))
+    InstructionNode -> DOM.NodeInstruction (DOM.Instruction (name nd) (text nd))
 
 toDocument :: Document -> DOM.Document
 toDocument d = DOM.Document (cdProlog d) (toElement (root d)) (cdEpilog d)

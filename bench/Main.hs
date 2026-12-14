@@ -80,6 +80,16 @@ instance NFData (Forced Compact.Document) where
     rnf (Forced d) = walk (Compact.root d) `seq` ()
       where
         walk x = sum (map walk (Compact.childElements x)) + length (Compact.attributes x) + 1 :: Int
+
+-- | The same walk as 'Forced', written with the compact DOM's patterns.
+newtype ViaPatterns = ViaPatterns Compact.Document
+
+instance NFData ViaPatterns where
+    rnf (ViaPatterns d) = walk (Compact.root d) `seq` ()
+      where
+        walk = \case
+            Compact.Elem _ as es -> sum (map walk es) + length as + 1 :: Int
+            _ -> 0
 instance NFData (Forced Conduit.Document) where
     rnf (Forced d) = rnf d
 
@@ -106,6 +116,7 @@ suite name input withLight =
     bgroup name $
         [ bench "fast-xml DOM" $ nf Fast.parse input
         , bench "fast-xml compact DOM" $ nf (fmap Forced . Compact.parse) input
+        , bench "fast-xml compact DOM (patterns)" $ nf (fmap ViaPatterns . Compact.parse) input
         , bench "fast-xml compact DOM (no walk)" $ whnf (either (const False) (const True) . Compact.parse) input
         , bench "xeno DOM (no walk)" $ whnf (either (const False) (const True) . XenoDOM.parse) input
         , bench "fast-xml SAX (count elements)" $
