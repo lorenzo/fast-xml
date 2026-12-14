@@ -91,7 +91,7 @@ test-suite fast-xml-test
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    Conformance, Fuzz
+  other-modules:    Conformance, Fuzz, Patterns
   ghc-options:      -threaded -Wno-incomplete-uni-patterns -Wno-incomplete-patterns
   build-depends:
       base

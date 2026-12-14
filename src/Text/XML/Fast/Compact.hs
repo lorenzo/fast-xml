@@ -949,9 +949,9 @@ children (Node d i)
         | j >= end = []
         | otherwise = Node d j : go (next d j)
 
-{- | The child elements: 'children' without the text, comment and
-processing-instruction nodes. Skips those records directly, without
-building a node for each.
+{- | The child elements: equivalent to @'filter' 'isElement' . 'children'@,
+but skips the text, CDATA, comment and processing-instruction records
+without building a node for each.
 -}
 childElements :: Node -> [Node]
 childElements (Node d i)
@@ -1050,11 +1050,8 @@ toElement nd = DOM.Element (name nd) (attributes nd) (map toNode (children nd))
 
 {- $patterns
 Read-only patterns for taking nodes apart, as with the ordinary DOM's
-constructors (they cannot build nodes: a 'Node' is a position in the
-document's array). They are views over the accessors, and each field is
-computed only if the match uses it: matching @'Element' n _ _@ costs a
-tag check and a slice of the input for the name, and text that contains
-references is decoded only if the match binds it.
+constructors. They cannot build nodes: a 'Node' is a position in the
+document's array.
 
 @
 prices :: C.Node -> [ByteString]
@@ -1062,10 +1059,27 @@ prices (C.Elem \"book\" _ es) = [t | C.Element \"price\" _ [C.Text t] <- es]
 prices _ = []
 @
 
-'Element' lists all children ('children'), 'Elem' only the child
+The fields are lazy, and each is computed when it is demanded: matching
+an element by name does not look at its attributes or children, and
+deferred text (see 'text') is decoded only when its bytes are needed. In
+optimised builds GHC removes the intermediate value the patterns go
+through, so a walk written with them allocates the same as one written
+with the accessors.
+
+'Element' binds all children ('children'), 'Elem' only the child
 elements ('childElements'), so that whitespace between elements does not
-get in the way of list patterns. The patterns clash with the ordinary
-DOM's constructors: import this module qualified.
+get in the way of list patterns. Use one of the two throughout a match:
+the exhaustiveness checker treats them as separate sets of patterns, and
+mixing them can leave cases unmatched (an element with only text matches
+neither @'Element' _ _ []@ nor @'Elem' _ _ (_ : _)@).
+
+The patterns clash with the ordinary DOM's constructors, so import this
+module qualified. Using them as @C.Element@ needs no extension; to name
+them in an import list, enable @PatternSynonyms@:
+
+@
+import Text.XML.Fast.Compact qualified as C (Node, pattern Element, pattern Text)
+@
 -}
 
 {- | What a node is, for the patterns. Lazy fields: a match computes only
@@ -1088,15 +1102,20 @@ view nd = case kind nd of
     InstructionNode -> ViewInstruction (name nd) (text nd)
 {-# INLINE view #-}
 
--- | An element: its name, attributes and all children.
+{- | An element: its name, attributes and all children, text and the other
+nodes included. See 'Elem' for the child elements only.
+-}
 pattern Element :: B.ByteString -> [Attribute] -> [Node] -> Node
 pattern Element n as cs <- (view -> ViewElement n as cs _)
 
--- | An element: its name, attributes and child elements only.
+{- | An element: its name, attributes and child elements only, without the
+text, CDATA, comment and processing-instruction children that 'Element'
+binds.
+-}
 pattern Elem :: B.ByteString -> [Attribute] -> [Node] -> Node
 pattern Elem n as es <- (view -> ViewElement n as _ es)
 
--- | A text node, decoded.
+-- | A text node. Deferred text is decoded when the bytes are demanded.
 pattern Text :: B.ByteString -> Node
 pattern Text t <- (view -> ViewText t)
 

@@ -76,8 +76,9 @@ prices input = do
   pure [ C.textContent p | b <- C.childElements (C.root doc), Just p <- [C.child "price" b] ]
 ```
 
-Nodes can also be taken apart with read-only pattern synonyms. A match
-computes only the fields it binds, so they cost no more than the accessors:
+Nodes can also be taken apart with read-only pattern synonyms. Their
+fields are lazy, and in optimised builds a walk written with them
+allocates the same as one written with the accessors:
 
 ```haskell
 bookPrices :: C.Node -> [B.ByteString]
@@ -85,8 +86,9 @@ bookPrices (C.Elem "book" _ es) = [t | C.Element "price" _ [C.Text t] <- es]
 bookPrices _ = []
 ```
 
-`Element` binds all children and `Elem` only the child elements. The other
-patterns are `Text`, `CData`, `Comment` and `Instruction`.
+`Element` binds all children and `Elem` only the child elements; use one
+of the two throughout a match. The other patterns are `Text`, `CData`,
+`Comment` and `Instruction`.
 
 ### SAX example
 

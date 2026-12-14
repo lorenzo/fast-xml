@@ -111,12 +111,39 @@ main = do
         , suite "deep (5000 levels)" nested False
         ]
 
+{- | Read every name, attribute, text and processing-instruction string of
+an already parsed compact document, with the accessors.
+-}
+readAccessors :: Compact.Node -> Int
+readAccessors nd = case Compact.kind nd of
+    Compact.ElementNode ->
+        B.length (Compact.name nd)
+            + attrBytes (Compact.attributes nd)
+            + sum (map readAccessors (Compact.children nd))
+    Compact.InstructionNode -> B.length (Compact.name nd) + B.length (Compact.text nd)
+    _ -> B.length (Compact.text nd)
+
+-- | 'readAccessors' with the patterns.
+readPatterns :: Compact.Node -> Int
+readPatterns = \case
+    Compact.Element n as cs -> B.length n + attrBytes as + sum (map readPatterns cs)
+    Compact.Text t -> B.length t
+    Compact.CData t -> B.length t
+    Compact.Comment t -> B.length t
+    Compact.Instruction t c -> B.length t + B.length c
+
+attrBytes :: [Fast.Attribute] -> Int
+attrBytes as = sum [B.length (Fast.attrName a) + B.length (Fast.attrValue a) | a <- as]
+
 suite :: String -> B.ByteString -> Bool -> Benchmark
 suite name input withLight =
     bgroup name $
         [ bench "fast-xml DOM" $ nf Fast.parse input
         , bench "fast-xml compact DOM" $ nf (fmap Forced . Compact.parse) input
         , bench "fast-xml compact DOM (patterns)" $ nf (fmap ViaPatterns . Compact.parse) input
+        , -- reading a document parsed once, outside the measurement
+          bench "compact read only (accessors)" $ nf (readAccessors . Compact.root) parsedOnce
+        , bench "compact read only (patterns)" $ nf (readPatterns . Compact.root) parsedOnce
         , bench "fast-xml compact DOM (no walk)" $ whnf (either (const False) (const True) . Compact.parse) input
         , bench "xeno DOM (no walk)" $ whnf (either (const False) (const True) . XenoDOM.parse) input
         , bench "fast-xml SAX (count elements)" $
@@ -127,6 +154,8 @@ suite name input withLight =
         , bench "xml-conduit" $ nf (either (const Nothing) (Just . Forced) . Conduit.parseLBS Conduit.def . BL.fromStrict) input
         ]
             ++ [bench "xml (xml-light)" $ nf (fmap lightSize . Light.parseXMLDoc) input | withLight]
+  where
+    !parsedOnce = either (error . Fast.renderError) id (Compact.parse input)
 
 -- | Force an xml-light tree completely.
 lightSize :: Light.Element -> Int
