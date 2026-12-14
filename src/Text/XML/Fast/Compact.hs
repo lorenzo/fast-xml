@@ -1,3 +1,6 @@
+{-# LANGUAGE MultiWayIf #-}
+{-# LANGUAGE PatternSynonyms #-}
+
 {- | A compact, array-backed DOM.
 
 The whole element tree is stored in a single unboxed array of 'Int's that
@@ -6,8 +9,9 @@ that had to be decoded). Building it allocates almost nothing on the
 Haskell heap, so the garbage collector has nothing to traverse or copy:
 this is the fastest way to get a navigable tree out of a large document.
 
-Nodes are lightweight cursors ('Node'); strings are produced on access as
-zero-copy slices. The parser performs exactly the same well-formedness
+Nodes are lightweight cursors ('Node'); strings are produced on access,
+as zero-copy slices where possible (text with references is decoded on
+access, see below). The parser performs exactly the same well-formedness
 checks and entity processing as "Text.XML.Fast.Parser", and 'toElement'
 converts to the ordinary DOM. 'textT' and 'textContentT' return 'T.Text'
 without validating the UTF-8 again.
@@ -74,6 +78,7 @@ import Control.Monad.ST (ST, runST)
 import Control.Monad.ST.Unsafe (unsafeIOToST, unsafeSTToIO)
 import Data.Bits (shiftR, (.&.), (.|.))
 import Data.ByteString qualified as B
+import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Internal qualified as BI
 import Data.ByteString.Unsafe qualified as BU
 import Data.Map.Strict qualified as M
@@ -87,19 +92,16 @@ import FlatParse.Stateful (
     Pos (..),
     Result (..),
     ask,
-    eof,
     getPos,
     liftST,
     local,
     runParserST,
     setPos,
-    (<|>),
  )
 import Foreign.ForeignPtr (withForeignPtr)
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, minusPtr, nullPtr, plusPtr)
-import Foreign.Storable (pokeByteOff)
 import GHC.Exts (Int (I#), int2Addr#)
 
 import Data.Text qualified as T
@@ -107,35 +109,72 @@ import Text.XML.Fast.Internal.Encoding (toUtf8)
 import Text.XML.Fast.Internal.Lexer hiding (name, prolog)
 import Text.XML.Fast.Internal.Lexer qualified as L
 import Text.XML.Fast.Internal.Prim (matchEndName)
+import Text.XML.Fast.Internal.RawText (decodeInto, decodeRaw)
 import Text.XML.Fast.Internal.Text (utf8Text)
 import Text.XML.Fast.Types hiding (Document (..), Node (..))
-import Text.XML.Fast.Types qualified as T
+import Text.XML.Fast.Types qualified as DOM
 
 --------------------------------------------------------------------------------
 -- Representation
 --
--- The node array holds one record per node, in document order:
+-- The node array holds one record per node, in document order. Indices into
+-- it count words ('Int's); string offsets and lengths count bytes.
 --
---   element      0, nameOff, nameLen, attrCount, end,
---                (attrNameOff, attrNameLen, valueOff, valueLen) * attrCount
---                ...children follow, up to index `end`
---   text         1, off, len
---   raw text     5, off, len   (an input slice with references or CRs,
---                               decoded on access, see 'decodeRaw')
---   CDATA        2, off, len
---   comment      3, off, len
---   PI           4, targetOff, targetLen, dataOff, dataLen
+-- Element record at index i:
 --
--- An offset >= 0 points into the input; an offset o < 0 points to position
--- (-o - 1) of the side buffer.
+--   i + 0   TagElement
+--   i + 1   name offset
+--   i + 2   name length
+--   i + 3   attribute count k
+--   i + 4   while the element is open: the index of its parent (-1 for the
+--           root). Once closed: the index just past its subtree.
+--   i + 5   attributes, four words each: name offset, name length, value
+--           offset, value length ('attrIndex')
+--
+-- Its children follow, from 'firstChild' (i + 5 + 4 * k) up to the end of
+-- its subtree ('subtreeEnd'). Open elements thus form a linked stack through
+-- slot 4, which is how the builder parses arbitrarily deep documents
+-- without recursing: closing an element reads its parent from slot 4, then
+-- overwrites it with the end index.
+--
+-- Other records:
+--
+--   TagText          off, len    text, as it reads
+--   TagDeferredText  off, len    an input slice with references or CRs,
+--                                decoded on access ("...Internal.RawText")
+--   TagCData         off, len
+--   TagComment       off, len
+--   TagPI            targetOff, targetLen, dataOff, dataLen
+--
+-- A string offset >= 0 is a position in the input. One < 0 is a position in
+-- the side buffer, which holds strings that are not slices of the input
+-- (decoded text, names from entity replacement text): position 0 is stored
+-- as -1, position 1 as -2, and so on ('sideOffset', 'sidePosition'). In the
+-- parent slot and in the builder's open-text slot, -1 is instead a "none"
+-- marker.
 
-tElement, tText, tCData, tComment, tPI, tRaw :: Int
-tElement = 0
-tText = 1
-tCData = 2
-tComment = 3
-tPI = 4
-tRaw = 5
+pattern TagElement, TagText, TagCData, TagComment, TagPI, TagDeferredText :: Int
+pattern TagElement = 0
+pattern TagText = 1
+pattern TagCData = 2
+pattern TagComment = 3
+pattern TagPI = 4
+pattern TagDeferredText = 5
+
+-- | The stored (negative) offset of side buffer position @pos@.
+sideOffset :: Int -> Int
+sideOffset pos = negate pos - 1
+{-# INLINE sideOffset #-}
+
+-- | The side buffer position of a stored negative offset.
+sidePosition :: Int -> Int
+sidePosition off = negate off - 1
+{-# INLINE sidePosition #-}
+
+-- | The index of attribute @k@ of the element record at @i@.
+attrIndex :: Int -> Int -> Int
+attrIndex i k = i + 5 + 4 * k
+{-# INLINE attrIndex #-}
 
 -- | A parsed document.
 data Document = Document
@@ -173,41 +212,33 @@ parseWith opts input = case toUtf8 input of
             Err (PErr pos msg) -> pure (Left (mkError bs (B.length bs - pos) msg))
             Fail -> pure (Left (mkError bs 0 "malformed document"))
 
-type PS s = ParserST s Env PErr
+-- | The shared lexer, run in the builder's 'ST' thread.
+type STParser s = ParserST s Env PErr
 
-document :: Builder s -> PS s (Prolog, [Misc], Env)
+document :: Builder s -> STParser s (Prolog, [Misc], Env)
 document b = do
-    (pro, env) <- prolog'
+    (pro, env) <- L.prolog
     local (const env) do
-        c <- peekByte
-        if c /= 0x3C
-            then (failAt "expected the root element")
-            else do
-                markupKind >>= \case
-                    MStartTag -> pure ()
-                    _ -> (failAt "expected the root element")
-                element b
-                epi <- miscs
-                eof <|> (failAt "unexpected content after the root element")
-                pure (pro, epi, env)
-  where
-    prolog' = L.prolog
+        rootOpener
+        element b
+        epi <- documentEnd
+        pure (pro, epi, env)
 
 -- | The root element, after @<@.
-element :: Builder s -> PS s ()
+element :: Builder s -> STParser s ()
 element b = do
     i <- startElement b (-1)
-    empty <- wasEmptyTag
+    empty <- startTagEnd
     unless empty do
         content b False i
         endName b i
     liftST (closeElement b i)
 
-{- | Parse a start tag after @<@ and write its record; returns its index.
-Attributes go straight into the array as they are parsed. Until the
-element is closed, its @end@ slot holds the index of its parent.
+{- | Parse a start tag after @<@, up to its @>@ or @/>@, and write its
+record; returns its index. Attributes go straight into the array as they
+are parsed. Until the element is closed, slot 4 holds @parent@.
 -}
-startElement :: Builder s -> Int -> PS s Int
+startElement :: Builder s -> Int -> STParser s Int
 startElement b parent = do
     n <- L.name
     env <- ask
@@ -218,7 +249,7 @@ startElement b parent = do
             pure i
         else do
             -- DTD attribute defaults and normalisation: the list-based path
-            as <- startTagRest n
+            as <- startTagAttrs n
             liftST (openElement b n as parent)
 {-# INLINE startElement #-}
 
@@ -227,10 +258,11 @@ slice of the input is compared in place; anything else (a mismatch, or a
 name from decoded entity text) goes through 'endTag', which also produces
 the error message.
 -}
-endName :: Builder s -> Int -> PS s ()
+endName :: Builder s -> Int -> STParser s ()
 endName b i = do
-    off <- liftST (readMutVar (bNodes b) >>= \arr -> readPrimArray arr (i + 1))
-    len <- liftST (readMutVar (bNodes b) >>= \arr -> readPrimArray arr (i + 2))
+    (off, len) <- liftST do
+        arr <- readMutVar (bNodes b)
+        (,) <$> readPrimArray arr (i + 1) <*> readPrimArray arr (i + 2)
     -- a non-negative offset lies within the input: 'strRef' only stores one
     -- after checking that (a check here would cost an allocation per end tag)
     if off < 0
@@ -246,26 +278,44 @@ endName b i = do
         endTag n
 {-# INLINE endName #-}
 
-{- | Same structure as the content loop of "Text.XML.Fast.Parser", writing
-records instead of building nodes. Character data is appended to the
-current text record as it is found (see 'textBS'), so text is merged across
-references and entity expansions without intermediate lists.
+{- | Same structure as the content loop of "Text.XML.Fast.Parser" (which
+explains @entityBody@), writing records instead of building nodes.
 
-Nested elements do not recurse: the loop carries the index of the
-innermost open element and returns at the end tag of @base@.
+Nested elements do not recurse: the loop carries the index @cur@ of the
+innermost open element, finds its parent in the record when it closes,
+and returns at the end tag of @base@.
+
+Character data goes into the open text record, so that text is merged
+across references and entity expansions without intermediate lists. The
+builder's open-text slot holds that record's index, or -1 when there is
+none; a text record is in one of these states:
+
+  * none open: the next character data starts a record;
+  * 'TagText' with an input offset: a zero-copy slice. Appending more
+    moves it to the end of the side buffer first ('sideRun');
+  * 'TagDeferredText': a run with references or CRs, left undecoded
+    ('rawRun'). Before anything is appended, 'materialize' decodes it
+    into the side buffer;
+  * 'TagText' with a side offset, at the end of the side buffer: appended
+    to in place.
+
+Any other node closes the open record ('noText'). An entity expansion
+can add text to the record before it, and leave one open after it.
+Character data that decodes to nothing (references to empty entities)
+opens no record, so it makes no node.
 -}
-content :: Builder s -> Bool -> Int -> PS s ()
-content b inEnt base = go base
+content :: Builder s -> Bool -> Int -> STParser s ()
+content b entityBody base = go base
   where
     go !cur = do
         t <- charData
         c0 <- peekByte
-        if not inEnt && (c0 == 0x26 || c0 == 0x0D)
+        if not entityBody && (c0 == 0x26 || c0 == 0x0D)
             then do
                 -- a reference or CR: unless text is already open (after an entity
-                -- expansion), keep the run as raw text
-                open <- liftST (readPrimArray (bState b) 1)
-                if open < 0
+                -- expansion), keep the run as deferred text
+                open <- liftST (readPrimArray (bState b) openTextSlot)
+                if open == noOpenText
                     then rawRun b (inputOffset b t) (not (B.null t))
                     else liftST (textBS b t)
                 c <- peekByte
@@ -280,25 +330,25 @@ content b inEnt base = go base
                 markupKind >>= \case
                     MStartTag -> do
                         i <- startElement b cur
-                        empty <- wasEmptyTag
+                        empty <- startTagEnd
                         if empty then liftST (closeElement b i) >> go cur else go i
                     MEndTag
                         | cur /= base -> do
                             endName b cur
                             parent <- liftST do
                                 arr <- readMutVar (bNodes b)
-                                readPrimArray arr (cur + 4)
+                                readPrimArray arr (cur + 4) -- read before closeElement overwrites it
                             liftST (closeElement b cur)
                             go parent
-                        | inEnt -> failAt "end tag without matching start tag in entity replacement text"
+                        | entityBody -> failAt "end tag without matching start tag in entity replacement text"
                         | otherwise -> pure ()
                     MComment -> do
                         x <- comment
-                        liftST (emitString b tComment x)
+                        liftST (emitString b TagComment x)
                         go cur
                     MCData -> do
                         x <- cdataSection
-                        liftST (emitString b tCData x)
+                        liftST (emitString b TagCData x)
                         go cur
                     MPI -> do
                         i <- instruction
@@ -319,24 +369,18 @@ content b inEnt base = go base
                                 entityResult n r
                                 go cur
             0x0D -> do
-                skipBytes 1
-                inEntity <- envInEntity <$> ask
-                if inEntity
-                    then liftST (textCode b 0x0D) >> go cur
-                    else do
-                        n <- peekByte
-                        if n == 0x0A then skipBytes 1 else pure ()
-                        liftST (textCode b 0x0A)
-                        go cur
+                lf <- contentLineEnd
+                liftST (textCode b lf)
+                go cur
             -1
-                | inEnt && cur == base -> pure ()
+                | entityBody && cur == base -> pure ()
                 | otherwise -> failAt "unexpected end of input: unclosed element"
             _ -> failAt "illegal character in content"
 
 {- | Continue a run of character data at top level that has reached a
 reference or a CR: scan on through references and line ends without
-decoding them, and store the run as a raw text record (a slice of the
-input, decoded on access). References are still checked (declared, valid
+decoding them, and store the run as a 'TagDeferredText' record (a slice
+of the input, decoded on access), left open. References are still checked (declared, valid
 characters, expansion limit). Stops before an entity reference whose
 replacement text contains markup, which the caller expands.
 
@@ -345,7 +389,7 @@ so far decodes to at least one character (a run of references to empty
 entities makes no node). Kept out of line: the common case, text without
 references, never gets here.
 -}
-rawRun :: Builder s -> Int -> Bool -> PS s ()
+rawRun :: Builder s -> Int -> Bool -> STParser s ()
 rawRun b start = go
   where
     go !out = do
@@ -370,7 +414,7 @@ rawRun b start = go
         t <- charData
         go (out || not (B.null t))
     finish' here out =
-        liftST (emitRun b start (B.length (bInput b) - here - start) (if out then 1 else 2))
+        when out (liftST (emitDeferredText b start (B.length (bInput b) - here - start)))
 {-# NOINLINE rawRun #-}
 
 --------------------------------------------------------------------------------
@@ -380,9 +424,7 @@ data Builder s = Builder
     { bNodes :: MutVar s (MutablePrimArray s Int)
     , bSide :: MutVar s (MutableByteArray s)
     , bState :: MutablePrimArray s Int
-    {- ^ 0: node words used, 1: index of a text record that may be extended
-    (or -1), 2: side buffer bytes used
-    -}
+    -- ^ counters, at 'nodesUsedSlot', 'openTextSlot' and 'sideUsedSlot'
     , bInput :: B.ByteString
     , bBase :: Int
     {- ^ address of the input buffer. Only used to read memory while
@@ -393,25 +435,45 @@ data Builder s = Builder
     -}
     }
 
+-- | Slots of 'bState': words of the node array in use.
+nodesUsedSlot :: Int
+nodesUsedSlot = 0
+
+{- | Slots of 'bState': the index of the open text record, which more
+character data extends, or 'noOpenText' (see 'content').
+-}
+openTextSlot :: Int
+openTextSlot = 1
+
+-- | Slots of 'bState': bytes of the side buffer in use.
+sideUsedSlot :: Int
+sideUsedSlot = 2
+
+noOpenText :: Int
+noOpenText = -1
+
 newBuilder :: B.ByteString -> ST s (Builder s)
 newBuilder bs = do
     -- about one word per four input bytes fits typical markup without a resize
     nodes <- newPrimArray (max 64 (B.length bs `div` 4))
     side <- newByteArray 256
     st <- newPrimArray 3
-    writePrimArray st 0 0
-    writePrimArray st 1 (-1)
-    writePrimArray st 2 0
+    writePrimArray st nodesUsedSlot 0
+    writePrimArray st openTextSlot noOpenText
+    writePrimArray st sideUsedSlot 0
     nv <- newMutVar nodes
     sv <- newMutVar side
     let BI.BS fp _ = bs
     pure (Builder nv sv st bs (unsafeForeignPtrToPtr fp `minusPtr` nullPtr))
 
--- | Reserve @k@ words; returns the array and the index of the first one.
+{- | Reserve @k@ words; returns the array and the index of the first one.
+Growing replaces the array: an array read before a call is stale after it
+(indices stay valid).
+-}
 reserve :: Builder s -> Int -> ST s (MutablePrimArray s Int, Int)
 reserve b k = do
     arr <- readMutVar (bNodes b)
-    used <- readPrimArray (bState b) 0
+    used <- readPrimArray (bState b) nodesUsedSlot
     cap <- getSizeofMutablePrimArray arr
     arr' <-
         if used + k <= cap
@@ -420,7 +482,7 @@ reserve b k = do
                 a <- resizeMutablePrimArray arr (max (used + k) (2 * cap))
                 writeMutVar (bNodes b) a
                 pure a
-    writePrimArray (bState b) 0 (used + k)
+    writePrimArray (bState b) nodesUsedSlot (used + k)
     pure (arr', used)
 {-# INLINE reserve #-}
 
@@ -428,27 +490,21 @@ reserve b k = do
 it, otherwise a copy in the side buffer.
 -}
 strRef :: Builder s -> B.ByteString -> ST s Int
-strRef b (BI.BS fp len)
+strRef b bs@(BI.BS fp len)
     | len == 0 = pure 0
     | p >= bBase b && p + len <= bBase b + B.length (bInput b) = pure (p - bBase b)
     | otherwise = do
-        side <- readMutVar (bSide b)
-        used <- readPrimArray (bState b) 2
-        cap <- getSizeofMutableByteArray side
-        side' <-
-            if used + len <= cap
-                then pure side
-                else do
-                    s' <- resizeMutableByteArray side (max (used + len) (2 * cap))
-                    writeMutVar (bSide b) s'
-                    pure s'
-        unsafeIOToST $ withForeignPtr fp \ptr -> unsafeSTToIO (copyPtrToMutableByteArray side' used ptr len)
-        writePrimArray (bState b) 2 (used + len)
-        pure (negate used - 1)
+        used <- readPrimArray (bState b) sideUsedSlot
+        side <- ensureSide b (used + len)
+        copyIn side used bs
+        writePrimArray (bState b) sideUsedSlot (used + len)
+        pure (sideOffset used)
   where
     p = unsafeForeignPtrToPtr fp `minusPtr` nullPtr
 
--- | Make sure the side buffer can hold @need@ bytes.
+{- | Make sure the side buffer can hold @need@ bytes. Like 'reserve', this
+can replace the buffer.
+-}
 ensureSide :: Builder s -> Int -> ST s (MutableByteArray s)
 ensureSide b need = do
     side <- readMutVar (bSide b)
@@ -473,36 +529,36 @@ the side buffer position to write the @k@ bytes at.
 -}
 sideRun :: Builder s -> Int -> ST s Int
 sideRun b k = do
-    prev <- readPrimArray (bState b) 1
-    used <- readPrimArray (bState b) 2
-    if prev < 0
+    prev <- readPrimArray (bState b) openTextSlot
+    used <- readPrimArray (bState b) sideUsedSlot
+    if prev == noOpenText
         then do
             _ <- ensureSide b (used + k)
             (arr, i) <- reserve b 3
-            writePrimArray arr i tText
-            writePrimArray arr (i + 1) (negate used - 1)
+            writePrimArray arr i TagText
+            writePrimArray arr (i + 1) (sideOffset used)
             writePrimArray arr (i + 2) k
-            writePrimArray (bState b) 1 i
-            writePrimArray (bState b) 2 (used + k)
+            writePrimArray (bState b) openTextSlot i
+            writePrimArray (bState b) sideUsedSlot (used + k)
             pure used
         else do
             arr <- readMutVar (bNodes b)
             off <- readPrimArray arr (prev + 1)
             len <- readPrimArray arr (prev + 2)
-            if off < 0 && negate off - 1 + len == used
+            if off < 0 && sidePosition off + len == used
                 then do
                     _ <- ensureSide b (used + k)
                     writePrimArray arr (prev + 2) (len + k)
-                    writePrimArray (bState b) 2 (used + k)
+                    writePrimArray (bState b) sideUsedSlot (used + k)
                     pure used
                 else do
                     side <- ensureSide b (used + len + k)
                     if off >= 0
                         then copyIn side used (BU.unsafeTake len (BU.unsafeDrop off (bInput b)))
-                        else copyMutableByteArray side used side (negate off - 1) len
-                    writePrimArray arr (prev + 1) (negate used - 1)
+                        else copyMutableByteArray side used side (sidePosition off) len
+                    writePrimArray arr (prev + 1) (sideOffset used)
                     writePrimArray arr (prev + 2) (len + k)
-                    writePrimArray (bState b) 2 (used + len + k)
+                    writePrimArray (bState b) sideUsedSlot (used + len + k)
                     pure (used + len)
 
 {- | Append character data: a slice of the input stays a zero-copy reference
@@ -512,16 +568,16 @@ textBS :: Builder s -> B.ByteString -> ST s ()
 textBS b t@(BI.BS fp len)
     | len == 0 = pure ()
     | otherwise = do
-        prev <- readPrimArray (bState b) 1
+        prev <- readPrimArray (bState b) openTextSlot
         let p = (unsafeForeignPtrToPtr fp `minusPtr` nullPtr) - bBase b
             inInput = p >= 0 && p + len <= B.length (bInput b)
-        if prev < 0 && inInput
+        if prev == noOpenText && inInput
             then do
                 (arr, i) <- reserve b 3
-                writePrimArray arr i tText
+                writePrimArray arr i TagText
                 writePrimArray arr (i + 1) p
                 writePrimArray arr (i + 2) len
-                writePrimArray (bState b) 1 i
+                writePrimArray (bState b) openTextSlot i
             else do
                 pos <- sideRun b len
                 side <- readMutVar (bSide b)
@@ -550,42 +606,41 @@ inputOffset :: Builder s -> B.ByteString -> Int
 inputOffset b (BI.BS fp _) = (unsafeForeignPtrToPtr fp `minusPtr` nullPtr) - bBase b
 {-# INLINE inputOffset #-}
 
-{- | Record a run of character data found by 'rawRun' and leave it open
-(@k@: 0 plain text, 1 raw text, 2 nothing).
--}
-emitRun :: Builder s -> Int -> Int -> Int -> ST s ()
-emitRun b off len k
-    | len == 0 || k == 2 = pure ()
+-- | Record a run of character data found by 'rawRun', and leave it open.
+emitDeferredText :: Builder s -> Int -> Int -> ST s ()
+emitDeferredText b off len
+    | len == 0 = pure ()
     | otherwise = do
         (arr, i) <- reserve b 3
-        writePrimArray arr i (if k == 1 then tRaw else tText)
+        writePrimArray arr i TagDeferredText
         writePrimArray arr (i + 1) off
         writePrimArray arr (i + 2) len
-        writePrimArray (bState b) 1 i
-{-# INLINE emitRun #-}
+        writePrimArray (bState b) openTextSlot i
+{-# INLINE emitDeferredText #-}
 
-{- | If the open text record is raw, decode it into the side buffer so that
-more text can be appended to it.
+{- | If the open text record is deferred, decode it into the side buffer so
+that more text can be appended to it.
 -}
 materialize :: Builder s -> M.Map B.ByteString Entity -> ST s ()
 materialize b ents = do
-    prev <- readPrimArray (bState b) 1
-    unless (prev < 0) do
+    prev <- readPrimArray (bState b) openTextSlot
+    unless (prev == noOpenText) do
         arr <- readMutVar (bNodes b)
         tag <- readPrimArray arr prev
-        when (tag == tRaw) do
+        when (tag == TagDeferredText) do
             off <- readPrimArray arr (prev + 1)
             len <- readPrimArray arr (prev + 2)
             let simple = M.mapMaybe (\case InternalEntity t True -> Just t; _ -> Nothing) ents
                 t = decodeRaw simple (BU.unsafeTake len (BU.unsafeDrop off (bInput b)))
             o <- strRef b t
             arr' <- readMutVar (bNodes b)
-            writePrimArray arr' prev tText
+            writePrimArray arr' prev TagText
             writePrimArray arr' (prev + 1) o
             writePrimArray arr' (prev + 2) (B.length t)
 
+-- | Close the open text record, if any: the next character data starts a new one.
 noText :: Builder s -> ST s ()
-noText b = writePrimArray (bState b) 1 (-1)
+noText b = writePrimArray (bState b) openTextSlot noOpenText
 {-# INLINE noText #-}
 
 emitString :: Builder s -> Int -> B.ByteString -> ST s ()
@@ -602,7 +657,7 @@ emitPI b (Instruction t d) = do
     o1 <- strRef b t
     o2 <- strRef b d
     (arr, i) <- reserve b 5
-    writePrimArray arr i tPI
+    writePrimArray arr i TagPI
     writePrimArray arr (i + 1) o1
     writePrimArray arr (i + 2) (B.length t)
     writePrimArray arr (i + 3) o2
@@ -614,7 +669,7 @@ openElement b n as parent = do
     no <- strRef b n
     let k = length as
     (arr0, i) <- reserve b (5 + 4 * k)
-    writePrimArray arr0 i tElement
+    writePrimArray arr0 i TagElement
     writePrimArray arr0 (i + 1) no
     writePrimArray arr0 (i + 2) (B.length n)
     writePrimArray arr0 (i + 3) k
@@ -634,7 +689,9 @@ openElement b n as parent = do
     pure i
 {-# INLINE openElement #-}
 
--- | Append an attribute to element @i@, which must be the last record.
+{- | Append an attribute to element @i@, which must be the last record (so
+the attribute lands right after the ones before it).
+-}
 addAttr :: Builder s -> Int -> B.ByteString -> B.ByteString -> ST s ()
 addAttr b i an av = do
     ao <- strRef b an
@@ -649,52 +706,41 @@ addAttr b i an av = do
 {-# INLINE addAttr #-}
 
 {- | Reject duplicate attribute names of element @i@, reporting the same
-name as 'startTagRest' would.
+name as 'startTagAttrs' would (the first one that is repeated later).
 -}
-checkAttrs :: Builder s -> Int -> PS s ()
+checkAttrs :: Builder s -> Int -> STParser s ()
 checkAttrs b i = do
     r <- liftST do
         arr <- readMutVar (bNodes b)
-        k <- readPrimArray arr (i + 3)
-        if k < 2
-            then pure Nothing
-            else
-                if k <= 12
-                    then do
-                        -- the first attribute that has a later duplicate
-                        let outer a
-                                | a >= k - 1 = pure Nothing
-                                | otherwise = do
-                                    !o1 <- readPrimArray arr (i + 5 + 4 * a)
-                                    !l1 <- readPrimArray arr (i + 6 + 4 * a)
-                                    let inner c
-                                            | c >= k = outer (a + 1)
-                                            | otherwise = do
-                                                !o2 <- readPrimArray arr (i + 5 + 4 * c)
-                                                !l2 <- readPrimArray arr (i + 6 + 4 * c)
-                                                same <- if l1 /= l2 then pure False else sameBytes b o1 o2 l1
-                                                if same then Just <$> stored b o1 l1 else inner (c + 1)
-                                    inner (a + 1)
-                        outer 0
-                    else do
-                        ns <-
-                            mapM
-                                ( \a -> do
-                                    o <- readPrimArray arr (i + 5 + 4 * a)
-                                    l <- readPrimArray arr (i + 6 + 4 * a)
-                                    stored b o l
-                                )
-                                [0 .. k - 1]
-                        pure (firstRepeat ns)
+        count <- readPrimArray arr (i + 3)
+        let nameAt a = (,) <$> readPrimArray arr (attrIndex i a) <*> readPrimArray arr (attrIndex i a + 1)
+            -- compare every pair, without building any strings
+            quadratic a
+                | a >= count - 1 = pure Nothing
+                | otherwise = do
+                    (o1, l1) <- nameAt a
+                    let later c
+                            | c >= count = quadratic (a + 1)
+                            | otherwise = do
+                                (o2, l2) <- nameAt c
+                                same <- if l1 /= l2 then pure False else sameBytes b o1 o2 l1
+                                if same then Just <$> stored b o1 l1 else later (c + 1)
+                    later (a + 1)
+            viaSet = do
+                names <- mapM (\a -> nameAt a >>= uncurry (stored b)) [0 .. count - 1]
+                pure (firstRepeat Set.empty names)
+        if
+            | count < 2 -> pure Nothing
+            | count <= smallAttrLimit -> quadratic 0
+            | otherwise -> viaSet
     case r of
         Nothing -> pure ()
-        Just d -> failAt ("duplicate attribute '" ++ map (toEnum . fromIntegral) (B.unpack d) ++ "'")
+        Just d -> failAt ("duplicate attribute '" ++ BC.unpack d ++ "'")
   where
-    firstRepeat = goS Set.empty
-    goS _ [] = Nothing
-    goS s (n : rest)
-        | Set.member n s = Just n
-        | otherwise = goS (Set.insert n s) rest
+    firstRepeat _ [] = Nothing
+    firstRepeat seen (n : rest)
+        | Set.member n seen = Just n
+        | otherwise = firstRepeat (Set.insert n seen) rest
 
 -- | Byte @j@ of a stored string.
 byteAt :: Builder s -> Int -> Int -> ST s Word8
@@ -702,7 +748,7 @@ byteAt b off j
     | off >= 0 = pure (BU.unsafeIndex (bInput b) (off + j))
     | otherwise = do
         side <- readMutVar (bSide b)
-        readByteArray side (negate off - 1 + j)
+        readByteArray side (sidePosition off + j)
 {-# INLINE byteAt #-}
 
 -- | Whether two stored strings of length @len@ are equal.
@@ -725,11 +771,12 @@ stored b off len
     | otherwise = do
         side <- readMutVar (bSide b)
         unsafeIOToST $ BI.create len \ptr ->
-            unsafeSTToIO (copyMutableByteArrayToPtr ptr side (negate off - 1) len)
+            unsafeSTToIO (copyMutableByteArrayToPtr ptr side (sidePosition off) len)
 
+-- | Close element @i@: slot 4 changes from its parent to the end of its subtree.
 closeElement :: Builder s -> Int -> ST s ()
 closeElement b i = do
-    used <- readPrimArray (bState b) 0
+    used <- readPrimArray (bState b) nodesUsedSlot
     arr <- readMutVar (bNodes b)
     writePrimArray arr (i + 4) used
     noText b
@@ -738,10 +785,10 @@ closeElement b i = do
 finish :: Builder s -> Prolog -> [Misc] -> Env -> ST s Document
 finish b pro epi env = do
     arr <- readMutVar (bNodes b)
-    used <- readPrimArray (bState b) 0
+    used <- readPrimArray (bState b) nodesUsedSlot
     shrinkMutablePrimArray arr used
     nodes <- unsafeFreezePrimArray arr
-    sideLen <- readPrimArray (bState b) 2
+    sideLen <- readPrimArray (bState b) sideUsedSlot
     side <-
         if sideLen == 0
             then pure B.empty
@@ -764,48 +811,52 @@ prolog = cdProlog
 epilog :: Document -> [Misc]
 epilog = cdEpilog
 
+-- | Word @j@ of the node array.
 at :: Document -> Int -> Int
 at d = indexPrimArray (cdNodes d)
 {-# INLINE at #-}
 
+-- | A stored string, from its offset and length.
 str :: Document -> Int -> Int -> B.ByteString
 str d off len
     | off >= 0 = BU.unsafeTake len (BU.unsafeDrop off (cdInput d))
-    | otherwise = BU.unsafeTake len (BU.unsafeDrop (negate off - 1) (cdSide d))
+    | otherwise = BU.unsafeTake len (BU.unsafeDrop (sidePosition off) (cdSide d))
 {-# INLINE str #-}
 
 kind :: Node -> NodeKind
 kind (Node d i) = case at d i of
-    0 -> ElementNode
-    2 -> CDataNode
-    3 -> CommentNode
-    4 -> InstructionNode
+    TagElement -> ElementNode
+    TagCData -> CDataNode
+    TagComment -> CommentNode
+    TagPI -> InstructionNode
     _ -> TextNode
 
 isElement :: Node -> Bool
-isElement (Node d i) = at d i == tElement
+isElement (Node d i) = at d i == TagElement
 {-# INLINE isElement #-}
 
 {- | The name of an element, or the target of a processing instruction;
-empty for other nodes. A slice of the input: see "Text.XML.Fast#memory".
+empty for other nodes. A slice of the input, except for elements from
+entity replacement text: see "Text.XML.Fast#memory".
 -}
 name :: Node -> B.ByteString
 name (Node d i)
-    | t == tElement || t == tPI = str d (at d (i + 1)) (at d (i + 2))
+    | t == TagElement || t == TagPI = str d (at d (i + 1)) (at d (i + 2))
     | otherwise = B.empty
   where
     t = at d i
 
 {- | The content of a text, CDATA or comment node, or the data of a
-processing instruction; empty for elements (see 'textContent'). Text with
-references is decoded into a new string on each call; anything else is a
-slice of the input (or, next to entities containing markup, of the buffer
-of values decoded while parsing). See "Text.XML.Fast#memory".
+processing instruction; empty for elements (see 'textContent'). Text that
+contains references or carriage returns is usually stored undecoded and
+then decoded into a new string on each call. Anything else is a slice of
+the input, or of the buffer of strings decoded while parsing (text next
+to entities containing markup, say). See "Text.XML.Fast#memory".
 -}
 text :: Node -> B.ByteString
 text (Node d i)
-    | t == tElement = B.empty
-    | t == tPI = str d (at d (i + 3)) (at d (i + 4))
+    | t == TagElement = B.empty
+    | t == TagPI = str d (at d (i + 3)) (at d (i + 4))
     | otherwise = textAt d i
   where
     t = at d i
@@ -819,168 +870,13 @@ was not allocated by GHC (memory-mapped, say), when it is a copy. Use
 textT :: Node -> T.Text
 textT = utf8Text . text
 
--- | The string of a text, raw text, CDATA or comment record.
+-- | The string of a text, deferred text, CDATA or comment record.
 textAt :: Document -> Int -> B.ByteString
 textAt d j
-    | at d j == tRaw = decodeRaw (cdEntities d) s
+    | at d j == TagDeferredText = decodeRaw (cdEntities d) s
     | otherwise = s
   where
     s = str d (at d (j + 1)) (at d (j + 2))
-
-{- | Decode a raw text record: references and line ends, as the parser would
-have. The slice was checked when it was parsed, so this does not
-validate.
-
-Predefined and character references never decode to more bytes than
-they take up, so the common case writes into one buffer of the slice's
-size in a single pass, copying the text between references in bulk. A
-reference to a declared text entity can expand, and switches to
-'decodeRawPieces'.
--}
-decodeRaw :: M.Map B.ByteString B.ByteString -> B.ByteString -> B.ByteString
-decodeRaw ents src = case BI.unsafeCreateUptoN' (B.length src) fill of
-    (out, True) -> out
-    (_, False) -> decodeRawPieces ents src
-  where
-    fill dst = do
-        n <- decodeInto src dst
-        pure (max n 0, n >= 0)
-{-# NOINLINE decodeRaw #-}
-
-{- | Decode a raw slice into a buffer of at least its length; returns the
-number of bytes written, or -1 if it refers to a declared text entity
-(which can expand: use 'decodeRawPieces'). Never reads outside the slice
-or writes more than its length, whatever the slice holds.
--}
-decodeInto :: B.ByteString -> Ptr Word8 -> IO Int
-decodeInto src dst = BU.unsafeUseAsCString src \csrc -> loop (castPtr csrc) 0 0
-  where
-    len = B.length src
-    at' i = BU.unsafeIndex src i
-    -- the next '&' or CR at or after i (or len)
-    special !i !lim
-        | i >= len = len
-        | i >= lim = case B.findIndex (\w -> w == 0x26 || w == 0x0D) (BU.unsafeDrop i src) of
-            Just k -> i + k
-            Nothing -> len
-        | otherwise = let w = at' i in if w == 0x26 || w == 0x0D then i else special (i + 1) lim
-    -- the ';' ending the reference at i, or len if there is none (which the
-    -- parser rules out, but the scan does not rely on it)
-    semi !i
-        | i >= len = len
-        | at' i == 0x3B = i
-        | otherwise = semi (i + 1)
-    loop :: Ptr Word8 -> Int -> Int -> IO Int
-    loop sp !i !o = do
-        let !j = special i (i + 32)
-            !plain = j - i
-        when (plain > 0) (copyBytes (dst `plusPtr` o) (sp `plusPtr` i) plain)
-        let !o1 = o + plain
-        if j >= len
-            then pure o1
-            else
-                if at' j == 0x0D
-                    then do
-                        pokeByteOff dst o1 (0x0A :: Word8)
-                        loop sp (if j + 1 < len && at' (j + 1) == 0x0A then j + 2 else j + 1) (o1 + 1)
-                    else do
-                        let !k = semi (j + 1)
-                        if k >= len
-                            then pure (-1) -- not a reference: leave it to the checked path
-                            else
-                                if at' (j + 1) == 0x23
-                                    then do
-                                        !n <- writeUtf8 dst o1 (codeAt (j + 2) k)
-                                        loop sp (k + 1) (o1 + n)
-                                    else case predefinedAt (j + 1) (k - j - 1) of
-                                        0 -> pure (-1)
-                                        w -> pokeByteOff dst o1 w >> loop sp (k + 1) (o1 + 1)
-    -- the code point of the digits in [i, k)
-    codeAt i k
-        | at' i == 0x78 = go16 (i + 1) 0
-        | otherwise = go10 i 0
-      where
-        go10 !j !acc = if j >= k then acc else go10 (j + 1) (acc * 10 + fromIntegral (at' j) - 48)
-        go16 !j !acc = if j >= k then acc else go16 (j + 1) (acc * 16 + hexVal (at' j))
-    hexVal w
-        | w <= 0x39 = fromIntegral w - 48
-        | w >= 0x61 = fromIntegral w - 87
-        | otherwise = fromIntegral w - 55
-    -- the byte a predefined entity name at i of length n stands for, or 0
-    predefinedAt i n = case at' i of
-        0x61
-            | n == 3 && at' (i + 1) == 0x6D && at' (i + 2) == 0x70 -> 0x26
-            | n == 4 && at' (i + 1) == 0x70 && at' (i + 2) == 0x6F && at' (i + 3) == 0x73 -> 0x27
-        0x6C | n == 2 && at' (i + 1) == 0x74 -> 0x3C
-        0x67 | n == 2 && at' (i + 1) == 0x74 -> 0x3E
-        0x71 | n == 4 && at' (i + 1) == 0x75 && at' (i + 2) == 0x6F && at' (i + 3) == 0x74 -> 0x22
-        _ -> 0 :: Word8
-
--- | The byte a predefined entity name stands for, or 0.
-predefinedByte :: Word8 -> Int -> B.ByteString -> Word8
-predefinedByte c n ref = case c of
-    0x61
-        | n == 3 && ref == "amp" -> 0x26
-        | n == 4 && ref == "apos" -> 0x27
-    0x6C | n == 2 && ref == "lt" -> 0x3C
-    0x67 | n == 2 && ref == "gt" -> 0x3E
-    0x71 | n == 4 && ref == "quot" -> 0x22
-    _ -> 0
-
--- | The value of the digits of a character reference (after @&#@).
-charCode :: B.ByteString -> Int
-charCode num = case B.uncons num of
-    Just (0x78, h) -> B.foldl' (\a w -> a * 16 + hexVal w) 0 h
-    _ -> B.foldl' (\a w -> a * 10 + fromIntegral w - 48) 0 num
-  where
-    hexVal w
-        | w <= 0x39 = fromIntegral w - 48
-        | w >= 0x61 = fromIntegral w - 87
-        | otherwise = fromIntegral w - 55
-
--- | Write a code point as UTF-8; returns the number of bytes.
-writeUtf8 :: Ptr Word8 -> Int -> Int -> IO Int
-writeUtf8 p o c
-    | c < 0x80 = w 0 c >> pure 1
-    | c < 0x800 = w 0 (0xC0 .|. shiftR c 6) >> w 1 (0x80 .|. c .&. 0x3F) >> pure 2
-    | c < 0x10000 =
-        w 0 (0xE0 .|. shiftR c 12)
-            >> w 1 (0x80 .|. shiftR c 6 .&. 0x3F)
-            >> w 2 (0x80 .|. c .&. 0x3F)
-            >> pure 3
-    | otherwise =
-        w 0 (0xF0 .|. shiftR c 18)
-            >> w 1 (0x80 .|. shiftR c 12 .&. 0x3F)
-            >> w 2 (0x80 .|. shiftR c 6 .&. 0x3F)
-            >> w 3 (0x80 .|. c .&. 0x3F)
-            >> pure 4
-  where
-    w i x = pokeByteOff p (o + i) (fromIntegral x :: Word8)
-
-{- | 'decodeRaw' for text that refers to declared entities. Named references
-other than the predefined ones are looked up in the plain-text entities;
-a missing one (an undeclared entity that the parser was allowed to skip)
-decodes to nothing.
--}
-decodeRawPieces :: M.Map B.ByteString B.ByteString -> B.ByteString -> B.ByteString
-decodeRawPieces ents = B.concat . go
-  where
-    go s = case B.findIndex (\w -> w == 0x26 || w == 0x0D) s of
-        Nothing -> [s | not (B.null s)]
-        Just i ->
-            let pre = BU.unsafeTake i s
-                rest = BU.unsafeDrop (i + 1) s
-                more
-                    | BU.unsafeIndex s i == 0x0D =
-                        "\n" : go (if not (B.null rest) && BU.unsafeHead rest == 0x0A then BU.unsafeTail rest else rest)
-                    | otherwise =
-                        let (ref, r) = B.break (== 0x3B) rest
-                         in refText ref : go (B.drop 1 r)
-             in if B.null pre then more else pre : more
-    refText ref = case B.uncons ref of
-        Just (0x23, num) -> encodeChar (charCode num)
-        Just (c, _) | w <- predefinedByte c (B.length ref) ref, w /= 0 -> B.singleton w
-        _ -> M.findWithDefault B.empty ref ents
 
 {- | The attributes of an element, in document order. Names and values are
 slices of the input, or of a buffer of values decoded while parsing: see
@@ -988,43 +884,53 @@ slices of the input, or of a buffer of values decoded while parsing: see
 -}
 attributes :: Node -> [Attribute]
 attributes (Node d i)
-    | at d i /= tElement = []
+    | at d i /= TagElement = []
     | otherwise =
         [ Attribute (str d (at d j) (at d (j + 1))) (str d (at d (j + 2)) (at d (j + 3)))
         | k <- [0 .. at d (i + 3) - 1]
-        , let j = i + 5 + 4 * k
+        , let j = attrIndex i k
         ]
 
 -- | The value of an attribute of an element, shared like 'attributes'.
 attr :: B.ByteString -> Node -> Maybe B.ByteString
 attr n (Node d i)
-    | at d i /= tElement = Nothing
+    | at d i /= TagElement = Nothing
     | otherwise = go 0
   where
     count = at d (i + 3)
     go k
         | k >= count = Nothing
         | otherwise =
-            let j = i + 5 + 4 * k
+            let j = attrIndex i k
              in if at d (j + 1) == B.length n && str d (at d j) (at d (j + 1)) == n
                     then Just (str d (at d (j + 2)) (at d (j + 3)))
                     else go (k + 1)
 
+-- | The index of the first child of the element record at @i@.
+firstChild :: Document -> Int -> Int
+firstChild d i = attrIndex i (at d (i + 3))
+{-# INLINE firstChild #-}
+
+-- | The index just past the subtree of the element record at @i@.
+subtreeEnd :: Document -> Int -> Int
+subtreeEnd d i = at d (i + 4)
+{-# INLINE subtreeEnd #-}
+
 -- | Index of the record after this node's subtree.
 next :: Document -> Int -> Int
 next d i = case at d i of
-    0 -> at d (i + 4)
-    4 -> i + 5
+    TagElement -> subtreeEnd d i
+    TagPI -> i + 5
     _ -> i + 3
 {-# INLINE next #-}
 
 -- | All child nodes.
 children :: Node -> [Node]
 children (Node d i)
-    | at d i /= tElement = []
-    | otherwise = go (i + 5 + 4 * at d (i + 3))
+    | at d i /= TagElement = []
+    | otherwise = go (firstChild d i)
   where
-    end = at d (i + 4)
+    end = subtreeEnd d i
     go j
         | j >= end = []
         | otherwise = Node d j : go (next d j)
@@ -1046,40 +952,40 @@ A linear scan of the node array.
 -}
 descendants :: Node -> [Node]
 descendants (Node d i)
-    | at d i /= tElement = []
-    | otherwise = go (i + 5 + 4 * at d (i + 3))
+    | at d i /= TagElement = []
+    | otherwise = go (firstChild d i)
   where
-    end = at d (i + 4)
+    end = subtreeEnd d i
     go j
         | j >= end = []
-        | at d j == tElement = Node d j : go (j + 5 + 4 * at d (j + 3))
+        | at d j == TagElement = Node d j : go (firstChild d j)
         | otherwise = go (next d j)
 
 descendantsNamed :: B.ByteString -> Node -> [Node]
 descendantsNamed n = filter ((== n) . name) . descendants
 
-{- | Concatenated text and CDATA of all descendants. Decodes raw text
+{- | Concatenated text and CDATA of all descendants. Decodes deferred text
 straight into the result. For an element, always a new string of its own,
 built on each call.
 -}
 textContent :: Node -> B.ByteString
 textContent nd@(Node d i)
-    | at d i /= tElement = text nd
+    | at d i /= TagElement = text nd
     | otherwise = case BI.unsafeCreateUptoN' bound fill of
         (out, True) -> out
         (_, False) -> B.concat (pieces first)
   where
-    first = i + 5 + 4 * at d (i + 3)
-    end = at d (i + 4)
-    isText t = t == tText || t == tCData || t == tRaw
-    -- decoding never makes a raw record longer, except through declared
+    first = firstChild d i
+    end = subtreeEnd d i
+    isText t = t == TagText || t == TagCData || t == TagDeferredText
+    -- decoding never makes a deferred record longer, except through declared
     -- entities (then 'fill' gives up and the pieces are concatenated)
     bound = go first 0
       where
         go !j !acc
             | j >= end = acc
             | isText t = go (j + 3) (acc + at d (j + 2))
-            | t == tElement = go (j + 5 + 4 * at d (j + 3)) acc
+            | t == TagElement = go (firstChild d j) acc
             | otherwise = go (next d j) acc
           where
             t = at d j
@@ -1088,21 +994,21 @@ textContent nd@(Node d i)
       where
         go !j !o
             | j >= end = pure (o, True)
-            | t == tRaw = do
+            | t == TagDeferredText = do
                 n <- decodeInto (str d (at d (j + 1)) (at d (j + 2))) (dst `plusPtr` o)
                 if n < 0 then pure (o, False) else go (j + 3) (o + n)
             | isText t = do
                 let s' = str d (at d (j + 1)) (at d (j + 2))
                 BU.unsafeUseAsCStringLen s' \(p, l) -> copyBytes (dst `plusPtr` o) (castPtr p) l
                 go (j + 3) (o + B.length s')
-            | t == tElement = go (j + 5 + 4 * at d (j + 3)) o
+            | t == TagElement = go (firstChild d j) o
             | otherwise = go (next d j) o
           where
             t = at d j
     pieces j
         | j >= end = []
         | isText t = let !x = textAt d j in x : pieces (j + 3)
-        | t == tElement = pieces (j + 5 + 4 * at d (j + 3))
+        | t == TagElement = pieces (firstChild d j)
         | otherwise = pieces (next d j)
       where
         t = at d j
@@ -1117,13 +1023,13 @@ textContentT = utf8Text . textContent
 toElement :: Node -> Element
 toElement nd = Element (name nd) (attributes nd) (map toNode (children nd))
 
-toNode :: Node -> T.Node
+toNode :: Node -> DOM.Node
 toNode nd = case kind nd of
-    ElementNode -> T.NodeElement (toElement nd)
-    TextNode -> T.NodeText (text nd)
-    CDataNode -> T.NodeCData (text nd)
-    CommentNode -> T.NodeComment (text nd)
-    InstructionNode -> T.NodeInstruction (Instruction (name nd) (text nd))
+    ElementNode -> DOM.NodeElement (toElement nd)
+    TextNode -> DOM.NodeText (text nd)
+    CDataNode -> DOM.NodeCData (text nd)
+    CommentNode -> DOM.NodeComment (text nd)
+    InstructionNode -> DOM.NodeInstruction (Instruction (name nd) (text nd))
 
-toDocument :: Document -> T.Document
-toDocument d = T.Document (cdProlog d) (toElement (root d)) (cdEpilog d)
+toDocument :: Document -> DOM.Document
+toDocument d = DOM.Document (cdProlog d) (toElement (root d)) (cdEpilog d)

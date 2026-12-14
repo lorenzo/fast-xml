@@ -15,7 +15,8 @@ module Text.XML.Fast.SAX (
 ) where
 
 import Data.ByteString qualified as B
-import FlatParse.Stateful (ask, eof, local, (<|>))
+import Data.List qualified as List
+import FlatParse.Stateful (local)
 
 import Text.XML.Fast.Internal.Encoding (toUtf8)
 import Text.XML.Fast.Internal.Lexer
@@ -68,19 +69,12 @@ document :: Handler s -> s -> P s
 document h s0 = do
     (pro, env) <- prolog
     let !s1 = onProlog h s0 pro
-        !s2 = foldl misc s1 (prologBefore pro ++ prologAfter pro)
+        !s2 = List.foldl' misc s1 (prologBefore pro ++ prologAfter pro)
     local (const env) do
-        c <- peekByte
-        if c /= 0x3C
-            then failAt "expected the root element"
-            else do
-                markupKind >>= \case
-                    MStartTag -> pure ()
-                    _ -> failAt "expected the root element"
-                !s3 <- element h s2
-                epi <- miscs
-                eof <|> failAt "unexpected content after the root element"
-                pure $! foldl misc s3 epi
+        rootOpener
+        !s3 <- element h s2
+        epi <- documentEnd
+        pure $! List.foldl' misc s3 epi
   where
     misc s (MiscComment c) = onComment h s c
     misc s (MiscInstruction i) = onInstruction h s i
@@ -89,9 +83,9 @@ document h s0 = do
 element :: Handler s -> s -> P s
 element h s = do
     n <- name
-    attrs <- startTagRest n
+    attrs <- startTagAttrs n
+    empty <- startTagEnd
     let !s1 = onStartElement h s n attrs
-    empty <- wasEmptyTag
     if empty
         then pure $! onEndElement h s1 n
         else do
@@ -99,8 +93,11 @@ element h s = do
             endTag n
             pure $! onEndElement h s2 n
 
+{- | Element content, as the content loop of "Text.XML.Fast.Parser" (which
+explains @entityBody@), calling the handler instead of building nodes.
+-}
 content :: Handler s -> Bool -> s -> [B.ByteString] -> P s
-content h inEnt s0 chunks0 = go s0 chunks0
+content h entityBody s0 chunks0 = go s0 chunks0
   where
     emit s [] = s
     emit s [t] = onText h s t
@@ -117,7 +114,7 @@ content h inEnt s0 chunks0 = go s0 chunks0
                         s'' <- element h s'
                         go s'' []
                     MEndTag
-                        | inEnt -> failAt "end tag without matching start tag in entity replacement text"
+                        | entityBody -> failAt "end tag without matching start tag in entity replacement text"
                         | otherwise -> pure $! emit s chunks'
                     MComment -> do
                         x <- comment
@@ -143,15 +140,9 @@ content h inEnt s0 chunks0 = go s0 chunks0
                                 s' <- withEntityText n txt (content h True s0 [])
                                 go s' []
             0x0D -> do
-                skipBytes 1
-                env <- ask
-                if envInEntity env
-                    then go s ("\r" : chunks')
-                    else do
-                        n <- peekByte
-                        if n == 0x0A then skipBytes 1 else pure ()
-                        go s ("\n" : chunks')
+                lf <- contentLineEnd
+                go s (encodeChar lf : chunks')
             -1
-                | inEnt -> pure $! emit s chunks'
+                | entityBody -> pure $! emit s chunks'
                 | otherwise -> failAt "unexpected end of input: unclosed element"
             _ -> failAt "illegal character in content"

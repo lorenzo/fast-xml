@@ -20,7 +20,7 @@ import Control.Monad (filterM, forM_, when)
 import Data.Bits (shiftR, xor)
 import Data.ByteString qualified as B
 import Data.ByteString.Unsafe qualified as BU
-import Data.List (isSuffixOf)
+import Data.List (isSuffixOf, sort)
 import Data.Word (Word8)
 import Foreign.C.Types (CInt (..), CSize (..))
 import Foreign.Marshal.Utils (copyBytes)
@@ -63,20 +63,22 @@ withGuard n act = do
   ps <- fromIntegral <$> c_getpagesize
   let pages = (n + ps - 1) `div` ps + 1
       size = fromIntegral (pages * ps)
+      guardOffset = (pages - 1) * ps -- the last page
   bracket
     (do p <- c_mmap nullPtr size (protRead + protWrite) (mapPrivate + mapAnonymous) (-1) 0
         when (p == nullPtr `plusPtr` (-1)) (fail "mmap failed")
-        r <- c_mprotect (p `plusPtr` ((pages - 1) * ps)) (fromIntegral ps) protNone
+        r <- c_mprotect (p `plusPtr` guardOffset) (fromIntegral ps) protNone
         when (r /= 0) (fail "mprotect failed")
         pure p)
     (\p -> c_munmap p size)
-    (\p -> act (castPtr p `plusPtr` ((pages - 1) * ps)))
+    (\p -> act (castPtr p `plusPtr` guardOffset))
 
--- | Parse the bytes as an input that ends right at the guard page. Everything
--- is forced before the buffer goes away, and nothing that could point into
--- it is returned.
-parseAtGuard :: Ptr Word8 -> B.ByteString -> IO ()
-parseAtGuard guard bs = do
+-- | Parse the bytes as an input that ends right at the guard page, with all
+-- three front ends, and check that the two DOMs agree. Everything is forced
+-- before the buffer goes away, and nothing that could point into it is
+-- returned. The label names the input in failure messages.
+parseAtGuard :: Ptr Word8 -> String -> B.ByteString -> IO ()
+parseAtGuard guard label bs = do
   let n = B.length bs
       dst = guard `plusPtr` negate n
   BU.unsafeUseAsCString bs \src -> copyBytes dst (castPtr src) n
@@ -84,19 +86,29 @@ parseAtGuard guard bs = do
   let dom = parse input
       compact = C.parse input
   evaluate (rnf dom)
-  _ <- evaluate case compact of
-    Left e -> length (show e)
-    Right d ->
-      let r = C.root d
-      in B.length (C.textContent r) + sum (map (B.length . C.text) (allNodes r))
-           + either (const 0) (const 1) (fmap (rnf . C.toDocument) compact)
-  _ <- evaluate (either (length . show) id (SAX.fold SAX.defaultHandler { SAX.onText = \c t -> c + B.length t } 0 input))
-  -- the two DOMs must still agree on what they accept
+  forceCompact compact
+  forceSax input
   case (dom, compact) of
-    (Right a, Right b) -> when (C.toDocument b /= a) (assertFailure "compact DOM differs")
-    (Left _, Right _) -> assertFailure "compact DOM accepted what the DOM rejected"
-    (Right _, Left _) -> assertFailure "compact DOM rejected what the DOM accepted"
+    (Right a, Right b) -> when (C.toDocument b /= a) (failure "compact DOM differs")
+    (Left _, Right _) -> failure "compact DOM accepted what the DOM rejected"
+    (Right _, Left _) -> failure "compact DOM rejected what the DOM accepted"
     _ -> pure ()
+  where
+    failure msg = assertFailure (label ++ ": " ++ msg)
+
+-- | Run every accessor of a compact document, which decodes deferred text.
+forceCompact :: Either XmlError C.Document -> IO ()
+forceCompact (Left e) = evaluate (rnf (show e))
+forceCompact (Right d) = do
+  let r = C.root d
+  evaluate (rnf (C.toDocument d))
+  evaluate (rnf (C.textContent r))
+  evaluate (rnf (map C.text (allNodes r)))
+
+-- | A fold over every event.
+forceSax :: B.ByteString -> IO ()
+forceSax input =
+  evaluate (rnf (either (length . show) id (SAX.fold SAX.defaultHandler { SAX.onText = \c t -> c + B.length t } 0 input)))
 
 -- | Every node of a compact tree.
 allNodes :: C.Node -> [C.Node]
@@ -113,7 +125,12 @@ cuts n
 -- | A deterministic pseudo-random stream (xorshift).
 randoms :: Int -> [Int]
 randoms seed = drop 1 (iterate next (seed * 2654435761 + 1))
-  where next x0 = let x1 = x0 `xor` (x0 * 8192); x2 = x1 `xor` (x1 `shiftR` 7); x3 = x2 `xor` (x2 * 131072) in x3 `mod` 2147483647
+  where
+    next x0 =
+      let x1 = x0 `xor` (x0 * 8192)
+          x2 = x1 `xor` (x1 `shiftR` 7)
+          x3 = x2 `xor` (x2 * 131072)
+      in x3 `mod` 2147483647
 
 -- | Copies of the file with a few bytes overwritten, drawn from bytes that
 -- matter to XML.
@@ -123,10 +140,12 @@ mutations seed bs
   | otherwise = take 8 (go (randoms seed))
   where
     interesting = B.pack (map (fromIntegral . fromEnum) "<>&;#x'\"]/!?-=\r\n \t" ++ [0x00, 0xC3, 0xA9, 0xEF, 0xBF, 0xBE])
-    go (a : b : c : rest) =
-      let i = a `mod` B.length bs
-          w = B.index interesting (b `mod` B.length interesting)
-          cut = if even c then B.length bs else i + 1 + c `mod` 16
+    -- each mutation overwrites one byte, and half of them also cut the
+    -- input shortly after it
+    go (posSeed : byteSeed : cutSeed : rest) =
+      let i = posSeed `mod` B.length bs
+          w = B.index interesting (byteSeed `mod` B.length interesting)
+          cut = if even cutSeed then B.length bs else i + 1 + cutSeed `mod` 16
       in B.take cut (B.take i bs <> B.singleton w <> B.drop (i + 1) bs) : go rest
     go _ = []
 
@@ -140,15 +159,21 @@ fuzzTests = do
         if null files then pure () else
           forM_ (zip [1 ..] files) \(k, f) -> do
             bs <- B.readFile f
-            let inputs = [ B.take c bs | c <- cuts (B.length bs) ] ++ mutations k bs
-            withGuard (B.length bs + 32) \g -> mapM_ (parseAtGuard g) inputs
+            let inputs =
+                  [ (f ++ " cut at " ++ show c, B.take c bs) | c <- cuts (B.length bs) ]
+                    ++ [ (f ++ " mutation " ++ show j, m) | (j, m) <- zip [1 :: Int ..] (mutations k bs) ]
+            withGuard (B.length bs + 32) \g -> mapM_ (uncurry (parseAtGuard g)) inputs
     , testCase "reads stay in bounds on UTF-16 input" $
-        withGuard 4096 \g -> mapM_ (parseAtGuard g . B.pack)
-            [ [0xFF, 0xFE, 0x3C], [0xFF, 0xFE, 0x3C, 0, 0x00], [0xFF, 0xFE, 0x3C, 0, 0x00, 0xD8]
-            , [0xFF, 0xFE, 0x3C, 0, 0x00, 0xD8, 0x00], [0xFE, 0xFF, 0, 0x3C, 0xD8, 0x00, 0xDC]
+        withGuard 4096 \g -> mapM_ (\ws -> parseAtGuard g (show ws) (B.pack ws))
+            [ -- UTF-16LE cut inside a code unit, and after a lone high surrogate
+              [0xFF, 0xFE, 0x3C], [0xFF, 0xFE, 0x3C, 0, 0x00], [0xFF, 0xFE, 0x3C, 0, 0x00, 0xD8]
+            , [0xFF, 0xFE, 0x3C, 0, 0x00, 0xD8, 0x00]
+              -- UTF-16BE cut inside a low surrogate
+            , [0xFE, 0xFF, 0, 0x3C, 0xD8, 0x00, 0xDC]
+              -- no BOM, detected from "<?" and cut
             , [0x3C, 0, 0x3F, 0, 0x78], [0, 0x3C, 0, 0x3F, 0xD8] ]
     , testCase "reads stay in bounds on tricky endings" $
-        withGuard 4096 \g -> mapM_ (parseAtGuard g . B.pack . map (fromIntegral . fromEnum))
+        withGuard 4096 \g -> mapM_ (\str -> parseAtGuard g (show str) (B.pack (map (fromIntegral . fromEnum) str)))
           [ "<a>&", "<a>&#", "<a>&#x", "<a>&#x4", "<a>&amp", "<a>x&lt", "<a>\r", "<a>]]", "<a>]"
           , "<a b='&", "<a b='&#", "<a b=\"x\r", "<a></a", "<a></", "<a><!--", "<a><!-", "<a><![CDATA["
           , "<a><?p", "<a><?p ?", "<!DOCTYPE a [<!ENTITY e 'x'>]><a>&e", "<a>\xEF", "<a>\xEF\xBF"
@@ -157,10 +182,10 @@ fuzzTests = do
 
 xmlFiles :: FilePath -> IO [FilePath]
 xmlFiles dir = do
-  entries <- map (dir </>) <$> listDirectory dir
+  entries <- map (dir </>) . sort <$> listDirectory dir
   subdirs <- filterM doesDirectoryExist entries
   here <- filterM doesFileExist [ e | e <- entries, ".xml" `isSuffixOf` e ]
   rest <- concat <$> mapM xmlFiles subdirs
-  pure (here ++ rest)
+  pure (sort here ++ rest)
 
 #endif

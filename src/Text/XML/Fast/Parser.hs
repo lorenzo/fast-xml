@@ -6,7 +6,7 @@ module Text.XML.Fast.Parser (
 ) where
 
 import Data.ByteString qualified as B
-import FlatParse.Stateful (ask, eof, local, (<|>))
+import FlatParse.Stateful (local)
 
 import Text.XML.Fast.Internal.Encoding (toUtf8)
 import Text.XML.Fast.Internal.Lexer
@@ -35,19 +35,17 @@ document :: P Document
 document = do
     (pro, env) <- prolog
     local (const env) do
-        c <- peekByte
-        if c /= 0x3C
-            then failAt "expected the root element"
-            else do
-                markupKind >>= \case
-                    MStartTag -> pure ()
-                    _ -> failAt "expected the root element"
-                elementNode >>= \case
-                    NodeElement root -> do
-                        epi <- miscs
-                        eof <|> failAt "unexpected content after the root element"
-                        pure (Document pro root epi)
-                    _ -> failAt "expected the root element"
+        rootOpener
+        root <- element
+        epi <- documentEnd
+        pure (Document pro root epi)
+
+-- | After @<@.
+element :: P Element
+element =
+    elementNode >>= \case
+        NodeElement e -> pure e
+        _ -> failAt "expected an element"
 
 {- | After @<@. Builds the 'NodeElement' directly so that no intermediate
 'Element' box is allocated.
@@ -55,16 +53,22 @@ document = do
 elementNode :: P Node
 elementNode = do
     n <- name
-    attrs <- startTagRest n
-    wasEmptyTag >>= \case
+    attrs <- startTagAttrs n
+    startTagEnd >>= \case
         True -> pure (NodeElement (Element n attrs []))
         False -> do
             kids <- content False []
             endTag n
             pure (NodeElement (Element n attrs kids))
 
-{- | Element content. In normal mode it stops after consuming @</@; in entity
-mode (parsing replacement text) it stops at the end of input.
+{- | Element content. Normally it stops after consuming the @</@ of the end
+tag. With @entityBody@ it parses the body of entity replacement text
+instead, which ends at the end of its input and must not close an element
+opened outside it.
+
+@entityBody@ is about where this loop stops, not about the input: an
+element nested in replacement text has an ordinary content loop, still
+reading replacement text (see 'envInEntity').
 
 The node list is built in document order by (non-tail) recursion, so no
 reversal is needed. @chunks@ holds the pending pieces of character data in
@@ -72,7 +76,7 @@ reverse; a single pending chunk is emitted as-is, so plain text is a
 zero-copy slice of the input.
 -}
 content :: Bool -> [B.ByteString] -> P [Node]
-content inEnt chunks0 = go chunks0
+content entityBody chunks0 = go chunks0
   where
     go chunks = do
         t <- charData
@@ -92,7 +96,7 @@ content inEnt chunks0 = go chunks0
                         rest <- go []
                         pure (emit (e : rest))
                     MEndTag
-                        | inEnt -> failAt "end tag without matching start tag in entity replacement text"
+                        | entityBody -> failAt "end tag without matching start tag in entity replacement text"
                         | otherwise -> pure (emit [])
                     MComment -> do
                         x <- comment
@@ -115,29 +119,30 @@ content inEnt chunks0 = go chunks0
                             then countExpansion (B.length txt) >> go (txt : chunks')
                             else do
                                 nodes <- withEntityText n txt (content True [])
-                                -- merge text at either edge of the expansion with the
-                                -- surrounding character data
-                                let (chunks1, mid) = case nodes of
-                                        NodeText x : r -> (x : chunks', r)
-                                        _ -> (chunks', nodes)
-                                case unsnocText mid of
-                                    Nothing -> go chunks1
-                                    Just (mid', trailing) -> do
-                                        rest <- go (maybe [] pure trailing)
-                                        pure (textNode chunks1 (mid' ++ rest))
+                                spliceExpansion chunks' nodes
             0x0D -> do
-                skipBytes 1
-                env <- ask
-                if envInEntity env
-                    then go ("\r" : chunks')
-                    else do
-                        n <- peekByte
-                        if n == 0x0A then skipBytes 1 else pure ()
-                        go ("\n" : chunks')
+                lf <- contentLineEnd
+                go (encodeChar lf : chunks')
             -1
-                | inEnt -> pure (textNode chunks' [])
+                | entityBody -> pure (textNode chunks' [])
                 | otherwise -> failAt "unexpected end of input: unclosed element"
             _ -> failAt "illegal character in content"
+
+    {- Insert the nodes of an entity expansion that contains markup, merging
+    text at either edge with the character data around it. With "a" pending,
+    an expansion "b<x/>c" and "d" following, this makes
+    [Text "ab", Element x, Text "cd"]: the leading "b" joins the pending
+    chunks, and the trailing "c" becomes the pending chunk of what follows.
+    -}
+    spliceExpansion chunks nodes = do
+        let (chunks1, mid) = case nodes of
+                NodeText x : r -> (x : chunks, r)
+                _ -> (chunks, nodes)
+        case unsnocText mid of
+            Nothing -> go chunks1
+            Just (mid', trailing) -> do
+                rest <- go (maybe [] pure trailing)
+                pure (textNode chunks1 (mid' ++ rest))
 
 -- | Split off trailing text from a non-empty node list.
 unsnocText :: [Node] -> Maybe ([Node], Maybe B.ByteString)

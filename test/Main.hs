@@ -41,6 +41,7 @@ main = do
             , namespaces
             , sax
             , compact
+            , ownership
             , roundTrip
             , conf
             , fuzz
@@ -99,41 +100,55 @@ textTests =
         [ testCase "predefined entities" $ kids "<a>&lt;&gt;&amp;&apos;&quot;</a>" @?= [NodeText "<>&'\""]
         , testCase "char refs" $ kids "<a>&#65;&#x42;&#x20AC;&#128512;</a>" @?= [NodeText (u "AB€😀")]
         , testCase "text merges around refs" $ kids "<a>x &amp; y</a>" @?= [NodeText "x & y"]
+        , testCase "'>' right after a start tag" $ do
+            -- a '>' that starts the content must not be taken for the end of
+            -- an empty-element tag
+            let cases =
+                    [ ("<a>></a>", Element "a" [] [NodeText ">"])
+                    , ("<a b='1'>></a>", Element "a" [Attribute "b" "1"] [NodeText ">"])
+                    , ("<a >>x</a>", Element "a" [] [NodeText ">x"])
+                    , ("<r><a>></a><b/>></r>", Element "r" [] [NodeElement (Element "a" [] [NodeText ">"]), NodeElement (Element "b" [] []), NodeText ">"])
+                    , ("<r><b/><c x='y'/>></r>", Element "r" [] [NodeElement (Element "b" [] []), NodeElement (Element "c" [Attribute "x" "y"] []), NodeText ">"])
+                    ]
+            mapM_
+                ( \(doc, el) -> do
+                    root doc @?= el
+                    fmap C.toElement (fmap C.root (C.parse doc)) @?= Right el
+                    SAX.fold SAX.defaultHandler{SAX.onText = \c t -> c <> t} "" doc @?= Right (textOf el)
+                )
+                cases
+            "<a/ >" `failsWith` "'>' or '/>'"
+            "<a /x>" `failsWith` "'>' or '/>'"
         , testCase "CRLF normalised" $ kids "<a>a\r\nb\rc\n</a>" @?= [NodeText "a\nb\nc\n"]
-        , testCase "stop bytes at every position in a word" $
+        , testGroup "stop bytes at every position in a word" $
             -- the scanners skip eight bytes at a time; put each special byte
             -- at every offset relative to a word boundary
-            mapM_
-                ( \k -> do
+            map
+                ( \k -> testCase ("offset " ++ show k) do
                     let p = BC.replicate k 'x'
                         q = BC.replicate (17 - k) 'y'
-                        el = docRoot . either (error . renderError) id . parse
-                        same doc = case (parse doc, C.parse doc) of
-                            (Right d, Right c) -> C.toDocument c @?= d
-                            (Left _, Left _) -> pure ()
-                            _ -> assertFailure ("DOMs disagree on " ++ show doc)
                         fails doc = assertBool ("accepted " ++ show doc) (isLeft (parse doc))
                     -- text
-                    elementChildren (el ("<a>" <> p <> "&amp;" <> q <> "</a>")) @?= [NodeText (p <> "&" <> q)]
-                    elementChildren (el ("<a>" <> p <> "\r\n" <> q <> "</a>")) @?= [NodeText (p <> "\n" <> q)]
-                    elementChildren (el ("<a>" <> p <> "]" <> q <> "</a>")) @?= [NodeText (p <> "]" <> q)]
+                    elementChildren (root ("<a>" <> p <> "&amp;" <> q <> "</a>")) @?= [NodeText (p <> "&" <> q)]
+                    elementChildren (root ("<a>" <> p <> "\r\n" <> q <> "</a>")) @?= [NodeText (p <> "\n" <> q)]
+                    elementChildren (root ("<a>" <> p <> "]" <> q <> "</a>")) @?= [NodeText (p <> "]" <> q)]
                     fails ("<a>" <> p <> "]]>" <> q <> "</a>")
                     fails ("<a>" <> p <> "\1" <> q <> "</a>")
                     fails ("<a>" <> p <> "\xEF\xBF\xBE" <> q <> "</a>")
                     -- attribute values
-                    elementAttrs (el ("<a v='" <> p <> "&amp;\t\n\"" <> q <> "'/>")) @?= [Attribute "v" (p <> "&  \"" <> q)]
-                    elementAttrs (el ("<a v=\"" <> p <> "\r\n'" <> q <> "\"/>")) @?= [Attribute "v" (p <> " '" <> q)]
+                    elementAttrs (root ("<a v='" <> p <> "&amp;\t\n\"" <> q <> "'/>")) @?= [Attribute "v" (p <> "&  \"" <> q)]
+                    elementAttrs (root ("<a v=\"" <> p <> "\r\n'" <> q <> "\"/>")) @?= [Attribute "v" (p <> " '" <> q)]
                     fails ("<a v='" <> p <> "<" <> q <> "'/>")
                     fails ("<a v='" <> p <> "\1" <> q <> "'/>")
                     -- comments, CDATA, processing instructions
-                    elementChildren (el ("<a><!--" <> p <> "-" <> q <> "\r\n--></a>")) @?= [NodeComment (p <> "-" <> q <> "\n")]
+                    elementChildren (root ("<a><!--" <> p <> "-" <> q <> "\r\n--></a>")) @?= [NodeComment (p <> "-" <> q <> "\n")]
                     fails ("<a><!--" <> p <> "--" <> q <> "--></a>")
-                    elementChildren (el ("<a><![CDATA[" <> p <> "]]" <> q <> "<&]]></a>")) @?= [NodeCData (p <> "]]" <> q <> "<&")]
-                    elementChildren (el ("<a><?t " <> p <> "?" <> q <> "\r?></a>")) @?= [NodeInstruction (Instruction "t" (p <> "?" <> q <> "\n"))]
+                    elementChildren (root ("<a><![CDATA[" <> p <> "]]" <> q <> "<&]]></a>")) @?= [NodeCData (p <> "]]" <> q <> "<&")]
+                    elementChildren (root ("<a><?t " <> p <> "?" <> q <> "\r?></a>")) @?= [NodeInstruction (Instruction "t" (p <> "?" <> q <> "\n"))]
                     fails ("<a><![CDATA[" <> p <> "\1" <> q <> "]]></a>")
                     fails ("<a><!--" <> p <> "\xEF\xBF\xBF" <> q <> "--></a>")
                     mapM_
-                        same
+                        agreesWithDom
                         [ "<a v='" <> p <> "&amp;" <> q <> "'>" <> p <> "&lt;" <> q <> "<!--" <> p <> "-" <> q <> "--><![CDATA[" <> p <> "]" <> q <> "]]></a>"
                         , "<a>" <> p <> "\r" <> q <> "<?t " <> p <> "?" <> q <> "?></a>"
                         ]
@@ -364,88 +379,69 @@ sax =
             fmap (const ()) (SAX.fold SAX.defaultHandler () "<a><b></a>") @?= fmap (const ()) (parse "<a><b></a>")
         ]
 
--- | The compact DOM must agree with the regular DOM.
+{- | The compact DOM must agree with the regular DOM.
+| Both DOMs accept the document and build the same tree.
+-}
 sameAsDom :: B.ByteString -> Assertion
 sameAsDom bs = case (parse bs, C.parse bs) of
     (Right d, Right c) -> C.toDocument c @?= d
+    (a, b) -> assertFailure ("expected both to accept\nDOM: " ++ show a ++ "\ncompact: " ++ show (fmap C.toDocument b))
+
+{- | Both DOMs build the same tree, or both reject the document with the
+same error. For lists that mix valid and invalid documents.
+-}
+agreesWithDom :: B.ByteString -> Assertion
+agreesWithDom bs = case (parse bs, C.parse bs) of
+    (Right d, Right c) -> C.toDocument c @?= d
     (Left e, Left e') -> e' @?= e
     (a, b) -> assertFailure ("DOM: " ++ show a ++ "\ncompact: " ++ show (fmap C.toDocument b))
+
+-- | Both DOMs reject the document with the same error.
+sameErrorAsDom :: B.ByteString -> Assertion
+sameErrorAsDom bs = case (parse bs, C.parse bs) of
+    (Left e, Left e') -> e' @?= e
+    (a, b) -> assertFailure ("expected both to reject\nDOM: " ++ show a ++ "\ncompact: " ++ show (fmap C.toDocument b))
 
 compact :: TestTree
 compact =
     testGroup
         "compact DOM"
-        [ testCase "predefined literals" $ do
-            let Right d = C.parse "<!DOCTYPE a [<!ENTITY ampx 'A'>]><a>&ampx;&amp;&#233;</a>"
-            C.textContent (C.root d) @?= u "A&\233"
-        , testCase "basic" $ sameAsDom "<?xml version='1.0'?><!--c--><a x='1' y=\"&lt;\"><b>t&amp;u</b><![CDATA[x]]><?p d?><!--k--><c/></a><!--e-->"
-        , testCase "entities with markup merge text" $
-            sameAsDom "<!DOCTYPE a [<!ENTITY e 'x<b>y</b>z'><!ENTITY t 'T'>]><a>1&e;2&t;3</a>"
-        , testCase "entity that is only text" $
-            sameAsDom "<!DOCTYPE a [<!ENTITY e '&#60;&#62;x'>]><a>1&e;2<b/>&e;</a>"
-        , testCase "decoded attributes and DTD defaults" $
-            sameAsDom "<!DOCTYPE a [<!ATTLIST a d CDATA 'dv' t NMTOKENS #IMPLIED>]><a v='a&#10;b' t=' x  y '/>"
-        , testCase "CRLF text" $ sameAsDom "<a>x\r\ny\rz</a>"
-        , testCase "references next to text and markup" $
-            sameAsDom "<a>&amp;&lt;x&#233;&#x1F600;&gt;<b/>&quot;&apos;\r\n<c>&#10;</c></a>"
-        , testCase "entity names starting like predefined ones" $
-            sameAsDom "<!DOCTYPE a [<!ENTITY ampx 'A'><!ENTITY ltx 'L'><!ENTITY quo 'Q'>]><a>&ampx;&ltx;&quo;&amp;</a>"
-        , testCase "predefined references stay escaped in entity values" $
-            sameAsDom "<!DOCTYPE a [<!ENTITY e 'x&lt;b/>&#38;amp;y'>]><a>&e;</a>"
-        , testCase "many adjacent expansions merge into one text node" $
-            sameAsDom (B.concat ("<!DOCTYPE a [<!ENTITY e 'x<!--c-->y'><!ENTITY s 'S'>]><a>t" : replicate 500 "&s;&#233;&amp;" ++ ["&e;u</a>"]))
-        , testCase "errors agree" $ mapM_ sameAsDom ["<a></b>", "<a>&x;</a>", "<a x='1' x='2'/>", "<a>"]
-        , testCase "attributes and duplicates" $ do
-            let attrs k = B.concat [B.concat [" a", BC.pack (show j), "='", BC.pack (show j), "'"] | j <- [1 .. k :: Int]]
-            mapM_
-                sameAsDom
-                [ "<r" <> attrs 12 <> "><e" <> attrs 30 <> "/></r>"
-                , "<r" <> attrs 12 <> " a3='x'/>"
-                , "<r" <> attrs 30 <> " a17='x' a2='y'/>"
-                , "<r b='1' c='2' b='3' c='4'/>"
-                , "<r><e x='1'/><e x='1' y='&amp;' z='&#233;'>t</e></r>"
-                , "<r x='1'y='2'/>"
-                , "<r x='1' y='2'"
-                , "<r x='1' / >"
-                ]
-        , testCase "elements in entity text" $
-            mapM_
-                sameAsDom
-                [ "<!DOCTYPE a [<!ENTITY e '<b x=\"1\" y=\"2\"><c/>t</b>'>]><a>&e;<d>&e;</d></a>"
-                , "<!DOCTYPE a [<!ENTITY e '<b x=\"1\" x=\"2\"/>'>]><a>&e;</a>"
-                , "<!DOCTYPE a [<!ENTITY e '<b>'>]><a>&e;</b></a>"
-                , "<!DOCTYPE a [<!ENTITY e '</a>'>]><a>&e;</a>"
-                , "<!DOCTYPE a [<!ENTITY e '<b><c></c>'>]><a>&e;</b></a>"
-                , "<!DOCTYPE a [<!ENTITY f '<c>&#38;</c>'><!ENTITY e '<b>&f;&f;</b>'>]><a>&e;</a>"
-                ]
-        , testCase "nesting and end tags" $
-            mapM_
-                sameAsDom
-                [ "<a><b><c></c><d/></b><e></e></a>"
-                , "<a><b></c></a>"
-                , "<a><b></a>"
-                , "<a><b>"
-                , "<a></a ><b/>"
-                , "<r><ab></a></r>"
-                , "<r><a></ab></r>"
-                , "<r><a></a"
-                , "<r><a></"
-                , "<r><a></a\t\n></r>"
-                , "<r><a></a/></r>"
-                , "<r><\195\169l>x</\195\169l></r>"
-                , "<r><\195\169l></\195\169></r>"
-                , B.concat (replicate 2000 "<d>") <> B.concat (replicate 2000 "</d>")
-                ]
-        , testCase "very deep nesting does not recurse" $ do
-            let n = 200000
-                Right d = C.parse (B.concat (replicate n "<d k='v'>") <> "x" <> B.concat (replicate n "</d>"))
-                depth nd = case C.childElements nd of
-                    [c] -> 1 + depth c
-                    _ -> 1 :: Int
-            depth (C.root d) @?= n
-        , testCase "raw text with references" $
-            mapM_
-                sameAsDom
+        [ testGroup
+            "representation and navigation"
+            [ testCase "predefined literals" $ do
+                let Right d = C.parse "<!DOCTYPE a [<!ENTITY ampx 'A'>]><a>&ampx;&amp;&#233;</a>"
+                C.textContent (C.root d) @?= u "A&\233"
+            , testCase "basic" $ sameAsDom "<?xml version='1.0'?><!--c--><a x='1' y=\"&lt;\"><b>t&amp;u</b><![CDATA[x]]><?p d?><!--k--><c/></a><!--e-->"
+            , testCase "accessors" $ do
+                let Right d = C.parse "<r><i k='v'>one</i><i>two</i><j/>tail</r>"
+                    r = C.root d
+                C.name r @?= "r"
+                map C.name (C.childElements r) @?= ["i", "i", "j"]
+                map C.textContent (C.childrenNamed "i" r) @?= ["one", "two"]
+                fmap (C.attr "k") (C.child "i" r) @?= Just (Just "v")
+                C.textContent r @?= "onetwotail"
+                length (C.descendants r) @?= 3
+                map C.kind (C.children r) @?= [C.ElementNode, C.ElementNode, C.ElementNode, C.TextNode]
+            , testCase "raw text accessors" $ do
+                let Right d = C.parse "<!DOCTYPE r [<!ENTITY t 'T'>]><r>a&amp;b&t;\r\nc<i>&#65;</i></r>"
+                    r = C.root d
+                map C.kind (C.children r) @?= [C.TextNode, C.ElementNode]
+                map C.text (C.children r) @?= ["a&bT\nc", ""]
+                C.textContent r @?= "a&bT\ncA"
+            , testCase "very deep nesting does not recurse" $ do
+                let n = 200000
+                    Right d = C.parse (B.concat (replicate n "<d k='v'>") <> "x" <> B.concat (replicate n "</d>"))
+                    depth nd = case C.childElements nd of
+                        [c] -> 1 + depth c
+                        _ -> 1 :: Int
+                depth (C.root d) @?= n
+            ]
+        , testGroup
+            "deferred text"
+            [ testCase "CRLF text" $ sameAsDom "<a>x\r\ny\rz</a>"
+            , testCase "references next to text and markup" $
+                sameAsDom "<a>&amp;&lt;x&#233;&#x1F600;&gt;<b/>&quot;&apos;\r\n<c>&#10;</c></a>"
+            , agreementCases "references and line ends" $
                 [ "<a>x&amp;y&#233;&#x1F600;&lt;&gt;&quot;&apos;z</a>"
                 , "<a>line\r\nnext\rlast\r</a>"
                 , "<a>\r\n</a>"
@@ -469,30 +465,69 @@ compact =
                 , "<!DOCTYPE a [<!ENTITY t 'T'><!ENTITY e ''>]><a>a&amp;&t;&#65;&e;\r\nb&t;</a>"
                 , "<!DOCTYPE a [<!ENTITY amp '&#38;#38;'><!ENTITY lt '&#38;#60;'>]><a>&amp;&lt;</a>"
                 ]
-        , testCase "raw text accessors" $ do
-            let Right d = C.parse "<!DOCTYPE r [<!ENTITY t 'T'>]><r>a&amp;b&t;\r\nc<i>&#65;</i></r>"
-                r = C.root d
-            map C.kind (C.children r) @?= [C.TextNode, C.ElementNode]
-            map C.text (C.children r) @?= ["a&bT\nc", ""]
-            C.textContent r @?= "a&bT\ncA"
-        , testCase "copyElement" $ do
-            let inputs =
-                    [ "<a/>"
-                    , "<a x='1'/>"
-                    , "<a>t</a>"
-                    , "<!DOCTYPE r [<!ENTITY e 'E'>]><r xmlns:p='u' p:k='v' j=''><p:i>a&amp;b&e;</p:i><![CDATA[c]]><!--m--><?pi d?><e/>\r\nt</r>"
-                    ]
-            mapM_
-                ( \i -> do
-                    let input = B.copy i
-                        Right doc = parse input
-                        e = docRoot doc
-                        e' = copyElement e
-                    e' @?= e
-                    assertBool ("shares the input: " ++ show i) (all (not . inside input) (strings e'))
-                )
-                inputs
-        , testProperty "copyElement equals the original" $ \(Doc e) -> copyElement e === e
+            , testCase "expansion limit applies to unexpanded references" $ do
+                let doc = "<!DOCTYPE a [<!ENTITY t '0123456789'>]><a>&t;&t;&t;</a>"
+                assertBool "should fail" (isLeft (C.parseWith defaultParseOptions{optEntityExpansionLimit = 25} doc))
+                assertBool "should pass" (not (isLeft (C.parseWith defaultParseOptions{optEntityExpansionLimit = 30} doc)))
+            ]
+        , testGroup
+            "entity expansion"
+            [ testCase "entities with markup merge text" $
+                sameAsDom "<!DOCTYPE a [<!ENTITY e 'x<b>y</b>z'><!ENTITY t 'T'>]><a>1&e;2&t;3</a>"
+            , testCase "entity that is only text" $
+                -- character references are expanded when the entity is declared: '&#38;#60;'
+                -- becomes '&#60;', which expands to a '<' that is text
+                sameAsDom "<!DOCTYPE a [<!ENTITY e '&#38;#60;&#62;x'>]><a>1&e;2<b/>&e;</a>"
+            , testCase "entity names starting like predefined ones" $
+                sameAsDom "<!DOCTYPE a [<!ENTITY ampx 'A'><!ENTITY ltx 'L'><!ENTITY quo 'Q'>]><a>&ampx;&ltx;&quo;&amp;</a>"
+            , testCase "predefined references stay escaped in entity values" $
+                sameAsDom "<!DOCTYPE a [<!ENTITY e 'x&lt;b/>&#38;amp;y'>]><a>&e;</a>"
+            , testCase "many adjacent expansions merge into one text node" $
+                sameAsDom (B.concat ("<!DOCTYPE a [<!ENTITY e 'x<!--c-->y'><!ENTITY s 'S'>]><a>t" : replicate 500 "&s;&#233;&amp;" ++ ["&e;u</a>"]))
+            , agreementCases "elements in entity text" $
+                [ "<!DOCTYPE a [<!ENTITY e '<b x=\"1\" y=\"2\"><c/>t</b>'>]><a>&e;<d>&e;</d></a>"
+                , "<!DOCTYPE a [<!ENTITY e '<b x=\"1\" x=\"2\"/>'>]><a>&e;</a>"
+                , "<!DOCTYPE a [<!ENTITY e '<b>'>]><a>&e;</b></a>"
+                , "<!DOCTYPE a [<!ENTITY e '</a>'>]><a>&e;</a>"
+                , "<!DOCTYPE a [<!ENTITY e '<b><c></c>'>]><a>&e;</b></a>"
+                , "<!DOCTYPE a [<!ENTITY f '<c>&#38;</c>'><!ENTITY e '<b>&f;&f;</b>'>]><a>&e;</a>"
+                ]
+            ]
+        , testGroup
+            "attributes"
+            [ testCase "decoded attributes and DTD defaults" $
+                sameAsDom "<!DOCTYPE a [<!ATTLIST a d CDATA 'dv' t NMTOKENS #IMPLIED>]><a v='a&#10;b' t=' x  y '/>"
+            , agreementCases "duplicates and spacing" $
+                [ "<r" <> numberedAttrs 12 <> "><e" <> numberedAttrs 30 <> "/></r>"
+                , "<r" <> numberedAttrs 12 <> " a3='x'/>"
+                , "<r" <> numberedAttrs 30 <> " a17='x' a2='y'/>"
+                , "<r b='1' c='2' b='3' c='4'/>"
+                , "<r><e x='1'/><e x='1' y='&amp;' z='&#233;'>t</e></r>"
+                , "<r x='1'y='2'/>"
+                , "<r x='1' y='2'"
+                , "<r x='1' / >"
+                ]
+            ]
+        , testGroup
+            "end tags and errors"
+            [ agreementCases "nesting and end tags" $
+                [ "<a><b><c></c><d/></b><e></e></a>"
+                , "<a><b></c></a>"
+                , "<a><b></a>"
+                , "<a><b>"
+                , "<a></a ><b/>"
+                , "<r><ab></a></r>"
+                , "<r><a></ab></r>"
+                , "<r><a></a"
+                , "<r><a></"
+                , "<r><a></a\t\n></r>"
+                , "<r><a></a/></r>"
+                , "<r><\195\169l>x</\195\169l></r>"
+                , "<r><\195\169l></\195\169></r>"
+                , B.concat (replicate 2000 "<d>") <> B.concat (replicate 2000 "</d>")
+                ]
+            , testCase "errors agree" $ mapM_ sameErrorAsDom ["<a></b>", "<a>&x;</a>", "<a x='1' x='2'/>", "<a>"]
+            ]
         , testCase "Text accessors" $ do
             let check input = do
                     let Right d = C.parse input
@@ -516,21 +551,44 @@ compact =
                     )
             let Right d = C.parse (B.copy doc)
             C.textContentT (C.root d) @?= T.pack "a&b\233\nc\128512\8364tailx"
-        , testCase "expansion limit applies to unexpanded references" $ do
-            let doc = "<!DOCTYPE a [<!ENTITY t '0123456789'>]><a>&t;&t;&t;</a>"
-            assertBool "should fail" (isLeft (C.parseWith defaultParseOptions{optEntityExpansionLimit = 25} doc))
-            assertBool "should pass" (not (isLeft (C.parseWith defaultParseOptions{optEntityExpansionLimit = 30} doc)))
-        , testCase "accessors" $ do
-            let Right d = C.parse "<r><i k='v'>one</i><i>two</i><j/>tail</r>"
-                r = C.root d
-            C.name r @?= "r"
-            map C.name (C.childElements r) @?= ["i", "i", "j"]
-            map C.textContent (C.childrenNamed "i" r) @?= ["one", "two"]
-            fmap (C.attr "k") (C.child "i" r) @?= Just (Just "v")
-            C.textContent r @?= "onetwotail"
-            length (C.descendants r) @?= 3
-            map C.kind (C.children r) @?= [C.ElementNode, C.ElementNode, C.ElementNode, C.TextNode]
         ]
+
+-- | Copies of a DOM that do not keep the input alive.
+ownership :: TestTree
+ownership =
+    testGroup
+        "DOM ownership"
+        [ testCase "copyElement" $ do
+            let inputs =
+                    [ "<a/>"
+                    , "<a x='1'/>"
+                    , "<a>t</a>"
+                    , "<!DOCTYPE r [<!ENTITY e 'E'>]><r xmlns:p='u' p:k='v' j=''><p:i>a&amp;b&e;</p:i><![CDATA[c]]><!--m--><?pi d?><e/>\r\nt</r>"
+                    ]
+            mapM_
+                ( \i -> do
+                    let input = B.copy i
+                        Right doc = parse input
+                        e = docRoot doc
+                        e' = copyElement e
+                    e' @?= e
+                    assertBool ("shares the input: " ++ show i) (all (not . inside input) (strings e'))
+                )
+                inputs
+        , testProperty "copyElement equals the original" $ \(Doc e) -> copyElement e === e
+        ]
+
+-- | Attributes a1='1' .. ak='k'.
+numberedAttrs :: Int -> B.ByteString
+numberedAttrs k = B.concat [B.concat [" a", BC.pack (show j), "='", BC.pack (show j), "'"] | j <- [1 .. k]]
+
+{- | One test per document, named after it: the two DOMs agree on each
+(same tree, or same error).
+-}
+agreementCases :: String -> [B.ByteString] -> TestTree
+agreementCases label docs = testGroup label [testCase (caseName d) (agreesWithDom d) | d <- docs]
+  where
+    caseName d = let n = show d in if length n > 70 then take 66 n ++ "...\"" else n
 
 --------------------------------------------------------------------------------
 -- Round trip
@@ -631,3 +689,7 @@ inside buf s = not (B.null s) && p >= b && p < b + B.length buf
     addr (BI.BS fp _) = unsafeForeignPtrToPtr fp `minusPtr` nullPtr
     p = addr s
     b = addr buf
+
+-- | All character data of an element, in document order.
+textOf :: Element -> B.ByteString
+textOf e = B.concat [t | n <- elementChildren e, t <- case n of NodeText x -> [x]; NodeElement c -> [textOf c]; _ -> []]

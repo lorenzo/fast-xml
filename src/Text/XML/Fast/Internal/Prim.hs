@@ -145,7 +145,8 @@ peekByte = ParserT \_fp !_r eob s n st ->
 {-# INLINE peekByte #-}
 
 {- | The byte at the given offset from the current position, or @-1@ if that
-is past the end of input.
+is past the end of input. Only the end is checked: the offset must not be
+negative.
 -}
 peekByteAt :: Int -> ParserT st r e Int
 peekByteAt (I# i) = ParserT \_fp !_r eob s n st ->
@@ -158,6 +159,10 @@ peekByteAt (I# i) = ParserT \_fp !_r eob s n st ->
 {- | At the name of an end tag: if the next @len@ bytes equal the @len@ bytes
 at @a@ and are followed by @>@ or whitespace, consume them and return
 'True'; otherwise consume nothing and return 'False'.
+
+The input side is bounds-checked; @a@ is not: it must point to @len@
+readable bytes that stay alive during the call (the compact DOM passes the
+element's name in the input, which flatparse keeps alive while parsing).
 -}
 matchEndName :: Addr# -> Int# -> ParserT st r e Bool
 matchEndName a len = ParserT \_fp !_r eob s n st ->
@@ -183,7 +188,8 @@ matchEndName a len = ParserT \_fp !_r eob s n st ->
 'peekByteAt'. Still checked: it never moves past the end of the input (a
 request for more bytes than are left stops at the end, where parsing then
 fails), so a mistake in a caller cannot make the scanners read out of
-bounds. A negative @k@ steps back over bytes just consumed.
+bounds. A negative @k@ steps back over bytes just consumed; that is not
+checked, so the caller must know that at least @-k@ bytes were consumed.
 
 One result constructor, like 'peekByte': a failure branch would make GHC
 box the results of the parsers that follow.

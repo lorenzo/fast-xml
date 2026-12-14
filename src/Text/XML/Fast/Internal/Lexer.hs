@@ -1,8 +1,10 @@
 {-# LANGUAGE TemplateHaskell #-}
 
-{- | The parsing machinery shared by the DOM and SAX front ends: the parser
-monad, lexical productions, references, attributes, the prolog and the
-DTD internal subset.
+{- | The parsing machinery shared by the three front ends (the DOM in
+"Text.XML.Fast.Parser", the compact DOM in "Text.XML.Fast.Compact" and the
+fold in "Text.XML.Fast.SAX"): the parser monad, lexical productions,
+references, attributes, document framing, the prolog and the DTD internal
+subset. Each front end has its own content loop, built from these pieces.
 -}
 module Text.XML.Fast.Internal.Lexer (
     -- * Parser monad
@@ -27,6 +29,7 @@ module Text.XML.Fast.Internal.Lexer (
     peekByteAt,
     skipBytes,
     isSpaceB,
+    contentLineEnd,
 
     -- * Markup
     comment,
@@ -42,13 +45,18 @@ module Text.XML.Fast.Internal.Lexer (
     entityEnd,
     entityResult,
     lookupGeneral,
-    startTagRest,
+    startTagAttrs,
     startTagWith,
-    wasEmptyTag,
+    startTagEnd,
+    smallAttrLimit,
     endTag,
     endTagTail,
     Markup (..),
     markupKind,
+
+    -- * Document framing
+    rootOpener,
+    documentEnd,
 
     -- * Prolog
     prolog,
@@ -104,7 +112,12 @@ data Env = Env
     , envActive :: [B.ByteString]
     -- ^ entities currently being expanded (recursion detection)
     , envInEntity :: Bool
-    -- ^ parsing replacement text: no line-ending normalisation
+    {- ^ the input is entity replacement text, which was normalised when it
+    was declared: a CR in it is a character reference's, and is kept. This
+    is about the buffer being read, not the content loop: an element nested
+    in replacement text is parsed by an ordinary element loop, still with
+    this set (compare the @entityBody@ argument of the content loops)
+    -}
     , envLaxUndeclared :: Bool
     {- ^ the DTD has declarations we did not read (an external subset or
     parameter entity references) and the document is not standalone: a
@@ -576,20 +589,14 @@ attSlow term mask acc0 = go acc0
         go (if B.null chunk then acc else chunk : acc)
     wsToSpace w = if w == 0x09 || w == 0x0A || w == 0x0D then 0x20 else w
 
-{- | Parse the attributes and the end of a start tag, after the element name.
-Returns the attributes (checked for uniqueness, with DTD defaults applied).
-Afterwards the input is positioned just after the closing @>@ of a normal
-start tag, or just after the @/@ of an empty-element tag (use
-'wasEmptyTag' to tell which).
+{- | Parse the attributes of a start tag, after the element name. Returns
+them checked for uniqueness, with DTD defaults applied, and leaves the input
+at the @>@ or @/>@ that ends the tag: follow with 'startTagEnd'.
 -}
-startTagRest :: B.ByteString -> P [Attribute]
-startTagRest ename = do
+startTagAttrs :: B.ByteString -> P [Attribute]
+startTagAttrs ename = do
     attrs <- go []
     env <- ask
-    c <- peekByte
-    if c == 0x3E
-        then skipBytes 1
-        else expect $(string "/>") "'>' or '/>'" >> skipBytes (-1)
     pure $! if M.null (envAttLists env) then attrs else applyAttDefs env ename attrs
   where
     go acc = do
@@ -605,10 +612,7 @@ startTagRest ename = do
                             then finish acc
                             else do
                                 n <- name
-                                skipSpaces
-                                expect $(char '=') "'=' after attribute name"
-                                skipSpaces
-                                v <- attValue
+                                v <- attributeValueAfterName
                                 go (Attribute n v : acc)
                     else
                         if c < 0
@@ -623,11 +627,11 @@ startTagRest ename = do
                 Just d -> failAt ("duplicate attribute '" ++ BC.unpack d ++ "'")
                 Nothing -> pure as
 
-{- | Like 'startTagRest', but without building a list: each attribute is
+{- | Like 'startTagAttrs', but without building a list: each attribute is
 handed to @onAttr@ as soon as it is parsed, and @check@ runs once after
-the last attribute (where 'startTagRest' checks uniqueness). DTD defaults
-are not applied, so callers must use 'startTagRest' when the document
-declares attribute lists. Leaves the input where 'startTagRest' does.
+the last attribute (where 'startTagAttrs' checks uniqueness). DTD defaults
+are not applied, so callers must use 'startTagAttrs' when the document
+declares attribute lists. Leaves the input where 'startTagAttrs' does.
 -}
 startTagWith ::
     (B.ByteString -> B.ByteString -> FP.ParserT st Env PErr ()) ->
@@ -638,46 +642,74 @@ startTagWith onAttr check = go
     go = do
         c <- peekByte
         if c == 0x3E || c == 0x2F
-            then end
+            then check
             else
                 if isSpaceB c
                     then do
                         skipSpaces
                         c' <- peekByte
                         if c' == 0x3E || c' == 0x2F
-                            then end
+                            then check
                             else do
                                 n <- name
-                                skipSpaces
-                                expect $(char '=') "'=' after attribute name"
-                                skipSpaces
-                                v <- attValue
+                                v <- attributeValueAfterName
                                 onAttr n v
                                 go
                     else
                         if c < 0
                             then failAt "unexpected end of input in start tag"
                             else failAt "expected whitespace, '>' or '/>' in start tag"
-    end = do
-        check
-        c <- peekByte
-        if c == 0x3E
-            then skipBytes 1
-            else expect $(string "/>") "'>' or '/>'" >> skipBytes (-1)
 {-# INLINE startTagWith #-}
 
-{- | After 'startTagRest': consume the @>@ of an empty-element tag and return
-'True', or return 'False' for a normal start tag.
--}
-wasEmptyTag :: P Bool
-wasEmptyTag = do
-    c <- peekByte
-    if c == 0x3E then skipBytes 1 >> pure True else pure False
-{-# INLINE wasEmptyTag #-}
+-- | After an attribute name: @=@, with optional spaces around it, and the value.
+attributeValueAfterName :: P B.ByteString
+attributeValueAfterName = do
+    skipSpaces
+    expect $(char '=') "'=' after attribute name"
+    skipSpaces
+    attValue
+{-# INLINE attributeValueAfterName #-}
 
+{- | At a CR in content: consume the line end and return the character it
+stands for. Outside replacement text, CR and CRLF become LF (§2.11); in
+replacement text (see 'envInEntity') a CR came from a character reference
+and stays.
+-}
+contentLineEnd :: P Int
+contentLineEnd = do
+    skipBytes 1
+    env <- ask
+    if envInEntity env
+        then pure 0x0D
+        else do
+            n <- peekByte
+            if n == 0x0A then skipBytes 1 else pure ()
+            pure 0x0A
+{-# INLINE contentLineEnd #-}
+
+{- | The end of a start tag, after its attributes: consumes @>@ and returns
+'False', or consumes @/>@ and returns 'True' for an empty-element tag.
+-}
+startTagEnd :: P Bool
+startTagEnd = do
+    c <- peekByte
+    if c == 0x3E
+        then skipBytes 1 >> pure False
+        else expect $(string "/>") "'>' or '/>'" >> pure True
+{-# INLINE startTagEnd #-}
+
+{- | Up to this many attributes, duplicates are found by comparing every
+pair; above it, through a set. The compact DOM has its own copy of the
+check and uses the same limit, so that both report the same name when
+several are repeated.
+-}
+smallAttrLimit :: Int
+smallAttrLimit = 12
+
+-- | The first attribute name that is repeated later.
 duplicate :: [Attribute] -> Maybe B.ByteString
 duplicate as
-    | length as <= 12 = quadratic as
+    | length as <= smallAttrLimit = quadratic as
     | otherwise = viaSet S.empty as
   where
     quadratic [] = Nothing
@@ -737,6 +769,27 @@ endTag n = do
                         ++ ">"
                     )
                 )
+
+--------------------------------------------------------------------------------
+-- Document framing
+
+-- | Before the root element: consume its @<@, or fail.
+rootOpener :: P ()
+rootOpener = do
+    c <- peekByte
+    if c /= 0x3C
+        then failAt "expected the root element"
+        else
+            markupKind >>= \case
+                MStartTag -> pure ()
+                _ -> failAt "expected the root element"
+
+-- | After the root element: the comments and PIs that may follow, then the end.
+documentEnd :: P [Misc]
+documentEnd = do
+    epi <- miscs
+    eof <|> failAt "unexpected content after the root element"
+    pure epi
 
 --------------------------------------------------------------------------------
 -- Prolog
