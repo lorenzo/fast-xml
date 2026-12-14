@@ -134,13 +134,16 @@ content h entityBody s0 chunks0 = go s0 chunks0
                     RefEntity n -> do
                         (txt, simple) <- lookupGeneral n
                         if simple
-                            then countExpansion (B.length txt) >> go s (txt : chunks')
+                            then do
+                                countExpansion (B.length txt)
+                                -- an empty entity adds no text (no empty 'onText' event)
+                                go s (if B.null txt then chunks' else txt : chunks')
                             else do
                                 let !s0 = emit s chunks'
                                 s' <- withEntityText n txt (content h True s0 [])
                                 go s' []
             0x0D -> do
-                lf <- contentLineEnd
+                lf <- lineEnd
                 go s (encodeChar lf : chunks')
             -1
                 | entityBody -> pure $! emit s chunks'

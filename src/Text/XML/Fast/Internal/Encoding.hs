@@ -3,6 +3,7 @@ module Text.XML.Fast.Internal.Encoding (
     toUtf8,
 ) where
 
+import Control.Monad (guard)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
@@ -102,23 +103,30 @@ utf16ToUtf8 be base src
           where
             c = unit i
 
--- | Extract the @encoding@ pseudo-attribute of an XML declaration, lowercased.
+{- | The @encoding@ pseudo-attribute of an XML declaration, lowercased, if
+the input starts with one. Runs before transcoding, on bytes in an
+ASCII-compatible encoding, so it only recognises the declaration: the
+parser checks it properly later. @<?xml@ must be followed by whitespace
+(@<?xml-stylesheet ...?>@ is a processing instruction), and the
+pseudo-attributes are read in order: @version@, then @encoding@.
+-}
 declaredEncoding :: B.ByteString -> Maybe B.ByteString
-declaredEncoding bs
-    | not ("<?xml" `B.isPrefixOf` bs) = Nothing
-    | otherwise =
-        let decl = fst (B.breakSubstring "?>" (B.take 512 bs))
-            (_, rest) = B.breakSubstring "encoding" decl
-         in if B.null rest
-                then Nothing
-                else
-                    let r1 = BC.dropWhile isSp (B.drop 8 rest)
-                     in case BC.uncons r1 of
-                            Just ('=', r2) -> case BC.uncons (BC.dropWhile isSp r2) of
-                                Just (q, r3)
-                                    | q == '"' || q == '\'' ->
-                                        Just (BC.map toLower (BC.takeWhile (/= q) r3))
-                                _ -> Nothing
-                            _ -> Nothing
+declaredEncoding bs = do
+    rest <- B.stripPrefix "<?xml" bs
+    (c, _) <- BC.uncons rest
+    guard (isSp c)
+    pseudoAttributes rest
   where
+    pseudoAttributes r0 = do
+        let r1 = BC.dropWhile isSp r0
+            (nm, r2) = BC.span isAsciiLower r1
+        r3 <- BC.stripPrefix "=" (BC.dropWhile isSp r2)
+        (q, r4) <- BC.uncons (BC.dropWhile isSp r3)
+        guard (q == '"' || q == '\'')
+        let (value, r5) = BC.break (== q) r4
+        case nm of
+            "version" -> pseudoAttributes (B.drop 1 r5)
+            "encoding" -> Just (BC.map toLower value)
+            _ -> Nothing
+    isAsciiLower c = c >= 'a' && c <= 'z'
     isSp c = c == ' ' || c == '\t' || c == '\n' || c == '\r'

@@ -16,11 +16,13 @@ module Text.XML.Fast.Namespace (
 ) where
 
 import Control.DeepSeq (NFData)
+import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import GHC.Generics (Generic)
 
-import Text.XML.Fast.Internal.Lexer (subsetEntityNames)
+import Text.XML.Fast.Internal.Lexer (subsetNames)
+import Text.XML.Fast.Internal.Prim (isNameStartCode)
 import Text.XML.Fast.Types
 
 -- | An expanded name. Equality and ordering ignore the prefix.
@@ -69,22 +71,27 @@ xmlnsNamespace = "http://www.w3.org/2000/xmlns/"
 
 {- | Resolve the root element of a document. Also checks the namespace
 constraints outside the root: no colons in processing instruction targets
-or in entity and notation names declared in the internal subset.
+(in the internal subset too) or in entity and notation names declared in
+the internal subset.
 -}
 resolve :: Document -> Either String NElement
 resolve (Document pro root epi) = do
     mapM_ misc (prologBefore pro ++ prologAfter pro ++ epi)
     case prologDoctype pro >>= doctypeInternalSubset of
-        Just sub
-            | (n : _) <- filter (BC.elem ':') (subsetEntityNames sub) ->
-                Left ("colon in entity or notation name: " ++ BC.unpack n)
-        _ -> pure ()
+        Nothing -> pure ()
+        Just sub -> do
+            (names, targets) <- either (Left . ("cannot read the internal subset: " ++)) Right (subsetNames sub)
+            case filter (BC.elem ':') names of
+                n : _ -> Left ("colon in entity or notation name: " ++ BC.unpack n)
+                [] -> pure ()
+            mapM_ target targets
     resolveElement root
   where
-    misc (MiscInstruction i)
-        | BC.elem ':' (piTarget i) =
-            Left ("colon in processing instruction target: " ++ BC.unpack (piTarget i))
+    misc (MiscInstruction i) = target (piTarget i)
     misc _ = pure ()
+    target t
+        | BC.elem ':' t = Left ("colon in processing instruction target: " ++ BC.unpack t)
+        | otherwise = pure ()
 
 {- | Resolve an element (assumed to have no namespace bindings in scope other
 than the built-in @xml@ prefix).
@@ -147,9 +154,12 @@ resolveElement = go [(Just "xml", xmlNamespace)]
     nonEmpty (Just u) | not (B.null u) = Just u
     nonEmpty _ = Nothing
 
+    -- the lexer checked the characters of the whole name, and that its first
+    -- one can start a name; the part after a colon must start a name too
     checkNCName s
         | B.null s = Left "empty prefix or local name"
         | BC.elem ':' s = Left ("more than one colon in name: " ++ BC.unpack s)
+        | not (isNameStartCode (firstCodePoint s)) = Left ("prefix or local name cannot start with its first character: " ++ BC.unpack s)
         | otherwise = pure ()
 
     checkUnique as = case dup (map naName as) of
@@ -157,3 +167,15 @@ resolveElement = go [(Just "xml", xmlNamespace)]
         Just q -> Left ("duplicate attribute {" ++ maybe "" BC.unpack (qnNamespace q) ++ "}" ++ BC.unpack (qnLocal q))
     dup [] = Nothing
     dup (q : qs) = if q `elem` qs then Just q else dup qs
+
+-- | The first code point of a non-empty UTF-8 string.
+firstCodePoint :: B.ByteString -> Int
+firstCodePoint s = case B.unpack (B.take 4 s) of
+    w : rest
+        | w < 0x80 -> fromIntegral w
+        | w < 0xE0 -> continue (fromIntegral w .&. 0x1F) (take 1 rest)
+        | w < 0xF0 -> continue (fromIntegral w .&. 0x0F) (take 2 rest)
+        | otherwise -> continue (fromIntegral w .&. 0x07) (take 3 rest)
+    [] -> 0
+  where
+    continue = foldl (\acc c -> acc `shiftL` 6 .|. (fromIntegral c .&. 0x3F))

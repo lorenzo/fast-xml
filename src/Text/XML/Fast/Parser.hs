@@ -121,7 +121,7 @@ content entityBody chunks0 = go chunks0
                                 nodes <- withEntityText n txt (content True [])
                                 spliceExpansion chunks' nodes
             0x0D -> do
-                lf <- contentLineEnd
+                lf <- lineEnd
                 go (encodeChar lf : chunks')
             -1
                 | entityBody -> pure (textNode chunks' [])

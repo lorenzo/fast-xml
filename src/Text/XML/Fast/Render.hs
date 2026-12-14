@@ -1,8 +1,9 @@
 {- | Serialising documents back to UTF-8 XML.
 
 Rendering is the inverse of parsing: @parse . render == Right@ for any
-document produced by the parser (modulo DTD-defaulted attributes, which are
-rendered explicitly).
+document produced by the parser, except that DTD-defaulted attributes are
+rendered explicitly and an @encoding@ in the XML declaration becomes
+@UTF-8@, since the output always is.
 -}
 module Text.XML.Fast.Render (
     render,
@@ -53,7 +54,9 @@ renderBuilder (Document (Prolog decl before dt after) root epi) =
             <> maybe mempty (\s -> " [" <> BB.byteString s <> "]") sub
             <> ">\n"
     extID (SystemID s) = " SYSTEM " <> lit s
-    extID (PublicID p s) = " PUBLIC " <> lit p <> (if B.null s then mempty else " " <> lit s)
+    -- a document type declaration always has a system literal, possibly empty
+    -- (only notations may omit it)
+    extID (PublicID p s) = " PUBLIC " <> lit p <> " " <> lit s
     lit s = if B.elem 0x22 s then "'" <> BB.byteString s <> "'" else "\"" <> BB.byteString s <> "\""
 
 renderElementBuilder :: Element -> BB.Builder

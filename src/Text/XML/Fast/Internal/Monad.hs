@@ -100,11 +100,17 @@ runTop p env bs = case runParser p env 0 bs of
     Fail -> Left (mkError bs 0 "malformed document")
     Err (PErr pos msg) -> Left (mkError bs (B.length bs - pos) msg)
 
+{- | An error at byte offset @off@ of the (UTF-8) input. Lines end at LF,
+CR or CRLF, as in XML; columns count characters.
+-}
 mkError :: B.ByteString -> Int -> String -> XmlError
 mkError bs off msg =
     let before = B.take off bs
-        line = BC.count '\n' before + 1
-        lastLine = snd (B.breakEnd (== 10) before)
+        -- a CR is a line end of its own unless an LF follows (anywhere: a
+        -- CR just before the offset may be followed by an LF at it)
+        loneCRs = length [() | i <- B.elemIndices 13 before, B.indexMaybe bs (i + 1) /= Just 10]
+        line = BC.count '\n' before + loneCRs + 1
+        lastLine = snd (B.breakEnd (\w -> w == 10 || w == 13) before)
         -- count characters, not bytes: skip UTF-8 continuation bytes
         col = B.length (B.filter (\w -> w .&. 0xC0 /= 0x80) lastLine) + 1
      in XmlError off line col msg
@@ -143,16 +149,10 @@ Shared by the pure and the 'ST'-based front ends.
 enterEntity :: B.ByteString -> B.ByteString -> P (Env, Int)
 enterEntity ename txt = do
     env <- ask
-    let opts = envOpts env
-        active = envActive env
+    let active = envActive env
     when (ename `elem` active) $
         failAt ("recursive reference to entity '" ++ BC.unpack ename ++ "'")
-    when (length active >= optEntityDepthLimit opts) $
-        failAt "entity references nested too deeply"
-    n <- get
-    let n' = n + B.length txt
-    when (n' > optEntityExpansionLimit opts) $
-        failAt "entity expansion limit exceeded"
+    n' <- expansionBudget (B.length txt)
     pure (env{envActive = ename : active, envInEntity = True}, n')
 
 -- | Replacement text must be consumed completely.
@@ -166,12 +166,28 @@ entityResult ename = \case
     Fail -> failAt ("malformed replacement text in entity '" ++ BC.unpack ename ++ "'")
     Err (PErr _ msg) -> failAt ("in entity '" ++ BC.unpack ename ++ "': " ++ msg)
 
--- | Count verbatim-inserted replacement text against the expansion limit.
+{- | Count the replacement text of an entity inserted verbatim (one without
+markup or references) against the limits. Like 'enterEntity', but there
+is no text to parse, so it cannot recurse.
+-}
 countExpansion :: Int -> P ()
-countExpansion k = do
-    n <- get
-    env <- ask
-    let n' = n + k
-    when (n' > optEntityExpansionLimit (envOpts env)) $ failAt "entity expansion limit exceeded"
-    put n'
+countExpansion k = expansionBudget k >>= put
 {-# INLINE countExpansion #-}
+
+{- | The limits on expanding one more entity, of @k@ bytes, at the current
+nesting: its depth ('optEntityDepthLimit') and the total bytes expanded
+('optEntityExpansionLimit'). Returns the new byte count. Both kinds of
+expansion go through here, so the two cannot drift apart.
+-}
+expansionBudget :: Int -> P Int
+expansionBudget k = do
+    env <- ask
+    let opts = envOpts env
+    when (length (envActive env) >= optEntityDepthLimit opts) $
+        failAt "entity references nested too deeply"
+    n <- get
+    let n' = n + k
+    when (n' > optEntityExpansionLimit opts) $
+        failAt "entity expansion limit exceeded"
+    pure n'
+{-# INLINE expansionBudget #-}

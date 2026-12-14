@@ -31,7 +31,7 @@ module Text.XML.Fast.Internal.Lexer (
     peekByteAt,
     skipBytes,
     isSpaceB,
-    contentLineEnd,
+    lineEnd,
 
     -- * Markup
     comment,
@@ -51,6 +51,7 @@ module Text.XML.Fast.Internal.Lexer (
     startTagWith,
     startTagEnd,
     smallAttrLimit,
+    firstRepeated,
     endTag,
     endTagTail,
     Markup (..),
@@ -63,7 +64,7 @@ module Text.XML.Fast.Internal.Lexer (
     -- * Prolog
     prolog,
     miscs,
-    subsetEntityNames,
+    subsetNames,
 ) where
 
 import Control.Monad (unless, when)
@@ -185,10 +186,8 @@ delimited skipBody what check = go []
         c <- peekByte
         if c == 0x0D
             then do
-                skipBytes 1
-                n <- peekByte
-                when (n == 0x0A) (skipBytes 1)
-                go ("\n" : chunk : acc)
+                lf <- lineEnd
+                go (encodeChar lf : chunk : acc)
             else do
                 k <- check c
                 skipBytes k
@@ -533,13 +532,14 @@ attributeValueAfterName = do
     attValue
 {-# INLINE attributeValueAfterName #-}
 
-{- | At a CR in content: consume the line end and return the character it
-stands for. Outside replacement text, CR and CRLF become LF (§2.11); in
+{- | At a CR in character data, comments, CDATA sections or processing
+instructions: consume the line end and return the character it stands
+for. Outside replacement text, CR and CRLF become LF (§2.11); in
 replacement text (see 'envInEntity') a CR came from a character reference
 and stays.
 -}
-contentLineEnd :: P Int
-contentLineEnd = do
+lineEnd :: P Int
+lineEnd = do
     skipBytes 1
     env <- ask
     if envInEntity env
@@ -548,7 +548,7 @@ contentLineEnd = do
             n <- peekByte
             if n == 0x0A then skipBytes 1 else pure ()
             pure 0x0A
-{-# INLINE contentLineEnd #-}
+{-# INLINE lineEnd #-}
 
 {- | The end of a start tag, after its attributes: consumes @>@ and returns
 'False', or consumes @/>@ and returns 'True' for an empty-element tag.
@@ -562,9 +562,9 @@ startTagEnd = do
 {-# INLINE startTagEnd #-}
 
 {- | Up to this many attributes, duplicates are found by comparing every
-pair; above it, through a set. The compact DOM has its own copy of the
-check and uses the same limit, so that both report the same name when
-several are repeated.
+pair; above it, through a set ('firstRepeated'). Both find the same name,
+so the limit only affects speed. The compact DOM has its own pairwise
+check, on the stored names.
 -}
 smallAttrLimit :: Int
 smallAttrLimit = 12
@@ -573,16 +573,25 @@ smallAttrLimit = 12
 duplicate :: [Attribute] -> Maybe B.ByteString
 duplicate as
     | length as <= smallAttrLimit = quadratic as
-    | otherwise = viaSet S.empty as
+    | otherwise = firstRepeated (map attrName as)
   where
     quadratic [] = Nothing
     quadratic (Attribute n _ : rest)
         | any ((== n) . attrName) rest = Just n
         | otherwise = quadratic rest
-    viaSet _ [] = Nothing
-    viaSet s (Attribute n _ : rest)
-        | S.member n s = Just n
-        | otherwise = viaSet (S.insert n s) rest
+
+{- | The first name that is repeated later, through a set: scanning from the
+right, the last name found among those after it is the first such name.
+(The first name seen twice from the left can be a different one: in
+@a b b a@ it is @b@, but @a@ is the one that is repeated later.)
+-}
+firstRepeated :: [B.ByteString] -> Maybe B.ByteString
+firstRepeated = go S.empty Nothing . reverse
+  where
+    go _ found [] = found
+    go seen found (n : rest)
+        | S.member n seen = go seen (Just n) rest
+        | otherwise = go (S.insert n seen) found rest
 
 applyAttDefs :: Env -> B.ByteString -> [Attribute] -> [Attribute]
 applyAttDefs env ename attrs = case M.lookup ename (envAttLists env) of
@@ -753,7 +762,7 @@ doctypeDecl standalone env0 = do
         if c == 0x5B
             then do
                 skipBytes 1
-                (raw, st) <- withByteString (intSubset (DtdState env0 True False [])) (\st raw -> pure (raw, st))
+                (raw, st) <- withByteString (intSubset (DtdState env0 True False [] [])) (\st raw -> pure (raw, st))
                 expect $(char ']') "']' at end of internal subset"
                 skipSpaces
                 pure (Just raw, (dtdEnv st){envLaxUndeclared = dtdSawPERef st})
@@ -769,6 +778,9 @@ doctypeDecl standalone env0 = do
 -- | Accumulated state while processing the internal subset.
 data DtdState = DtdState
     { dtdEnv :: Env
+    {- ^ the declarations read so far, in the tables of an 'Env' (its
+    expansion state is not used: see 'withDeclarations')
+    -}
     , dtdProcess :: Bool
     {- ^ becomes False after a reference to a parameter entity that was not
     read; later entity and attribute-list declarations are then ignored
@@ -776,6 +788,8 @@ data DtdState = DtdState
     -}
     , dtdSawPERef :: Bool
     , dtdNotations :: [B.ByteString]
+    , dtdTargets :: [B.ByteString]
+    -- ^ targets of the processing instructions in the subset
     }
 
 -- | Markup declarations until @]@ (not consumed) or end of input.
@@ -793,15 +807,22 @@ intSubset st = do
             st <- pure st{dtdSawPERef = True}
             case M.lookup n (envParams (dtdEnv st)) of
                 Just (InternalEntity t _) | dtdProcess st -> do
-                    st' <-
-                        local (const (dtdEnv st)) $
-                            withEntityText n t (intSubset st)
+                    st' <- withDeclarations st (withEntityText n t (intSubset st))
                     intSubset st'
                 Just _ -> intSubset st{dtdProcess = False}
                 Nothing -> intSubset st{dtdProcess = False}
         _ -> do
-            st' <- local (const (dtdEnv st)) (markupDecl st)
+            st' <- withDeclarations st (markupDecl st)
             intSubset st'
+
+{- | Run a parser with the declarations read so far. Only the declaration
+tables come from the 'DtdState': the state of entity expansion (which
+entities are being expanded, whether the input is replacement text) is
+the current one, so that a parameter entity cannot recurse unnoticed.
+-}
+withDeclarations :: DtdState -> P a -> P a
+withDeclarations st p =
+    local (\cur -> (dtdEnv st){envActive = envActive cur, envInEntity = envInEntity cur}) p
 
 markupDecl :: DtdState -> P DtdState
 markupDecl st =
@@ -809,7 +830,7 @@ markupDecl st =
         [|
             case _ of
                 "<!--" -> comment >> pure st
-                "<?" -> instruction >> pure st
+                "<?" -> instruction >>= \i -> pure st{dtdTargets = piTarget i : dtdTargets st}
                 "<!ENTITY" -> entityDecl st
                 "<!ATTLIST" -> attlistDecl st
                 "<!ELEMENT" -> elementDecl >> pure st
@@ -955,19 +976,25 @@ attlistDecl st = do
   where
     dedupe [] = []
     dedupe (d : ds) = d : dedupe (filter ((/= adName d) . adName) ds)
+    -- after the element name or a definition: '>', or whitespace and then
+    -- '>' or another definition
     go acc = do
-        skipSpaces
         c <- peekByte
         if c == 0x3E
             then skipBytes 1 >> pure (reverse acc)
             else do
-                n <- name
                 requireSpace
-                cdata <- attType
-                requireSpace
-                dflt <- defaultDecl
-                let dflt' = if cdata then dflt else collapseSpaces <$> dflt
-                go (AttDef n cdata dflt' : acc)
+                c' <- peekByte
+                if c' == 0x3E
+                    then skipBytes 1 >> pure (reverse acc)
+                    else do
+                        n <- name
+                        requireSpace
+                        cdata <- attType
+                        requireSpace
+                        dflt <- defaultDecl
+                        let dflt' = if cdata then dflt else collapseSpaces <$> dflt
+                        go (AttDef n cdata dflt' : acc)
     attType =
         $( switch
             [|
@@ -1063,11 +1090,20 @@ notationDecl = do
     endDecl
     pure n
 
-{- | Names of all general and parameter entities and notations declared in an
-internal subset (as kept in 'doctypeInternalSubset').
+{- | The names declared in an internal subset (as kept in
+'doctypeInternalSubset'), for the namespace checks: the general and
+parameter entities and notations, and the targets of the processing
+instructions. The subset is parsed again, with 'defaultParseOptions'
+(entity expansion limits included); an error is returned as such, not as
+an empty result.
 -}
-subsetEntityNames :: B.ByteString -> [B.ByteString]
-subsetEntityNames raw =
-    case runParser (intSubset (DtdState (initialEnv defaultParseOptions) True False [])) (initialEnv defaultParseOptions) 0 raw of
-        OK st _ _ -> M.keys (envEntities (dtdEnv st)) ++ M.keys (envParams (dtdEnv st)) ++ dtdNotations st
-        _ -> []
+subsetNames :: B.ByteString -> Either String ([B.ByteString], [B.ByteString])
+subsetNames raw =
+    case runParser (intSubset (DtdState (initialEnv defaultParseOptions) True False [] [])) (initialEnv defaultParseOptions) 0 raw of
+        OK st _ _ ->
+            Right
+                ( M.keys (envEntities (dtdEnv st)) ++ M.keys (envParams (dtdEnv st)) ++ dtdNotations st
+                , dtdTargets st
+                )
+        Err (PErr _ msg) -> Left msg
+        Fail -> Left "malformed internal subset"

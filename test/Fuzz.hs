@@ -87,11 +87,16 @@ parseAtGuard guard label bs = do
       compact = C.parse input
   evaluate (rnf dom)
   forceCompact compact
-  forceSax input
+  sax <- forceSax input
   case (dom, compact) of
     (Right a, Right b) -> when (C.toDocument b /= a) (failure "compact DOM differs")
     (Left _, Right _) -> failure "compact DOM accepted what the DOM rejected"
     (Right _, Left _) -> failure "compact DOM rejected what the DOM accepted"
+    _ -> pure ()
+  case (dom, sax) of
+    (Left e, Left e') -> when (e /= e') (failure ("SAX error differs: " ++ show e' ++ " vs " ++ show e))
+    (Right _, Left e) -> failure ("SAX rejected what the DOM accepted: " ++ show e)
+    (Left _, Right _) -> failure "SAX accepted what the DOM rejected"
     _ -> pure ()
   where
     failure msg = assertFailure (label ++ ": " ++ msg)
@@ -105,10 +110,12 @@ forceCompact (Right d) = do
   evaluate (rnf (C.textContent r))
   evaluate (rnf (map C.text (allNodes r)))
 
--- | A fold over every event.
-forceSax :: B.ByteString -> IO ()
-forceSax input =
-  evaluate (rnf (either (length . show) id (SAX.fold SAX.defaultHandler { SAX.onText = \c t -> c + B.length t } 0 input)))
+-- | A fold over every event; the result, forced.
+forceSax :: B.ByteString -> IO (Either XmlError Int)
+forceSax input = do
+  let r = SAX.fold SAX.defaultHandler { SAX.onText = \c t -> c + B.length t } 0 input
+  evaluate (rnf (either show show r))
+  pure r
 
 -- | Every node of a compact tree.
 allNodes :: C.Node -> [C.Node]
@@ -155,8 +162,9 @@ fuzzTests = do
   present <- doesDirectoryExist root
   files <- if present then xmlFiles root else pure []
   pure $ testGroup "guard page"
-    [ testCase "reads stay in bounds on cut and mutated W3C files" $
-        if null files then pure () else
+    [ if null files
+        then testCase "cut and mutated W3C files (skipped: run scripts/fetch-xmlts.sh)" (pure ())
+        else testCase "reads stay in bounds on cut and mutated W3C files" $
           forM_ (zip [1 ..] files) \(k, f) -> do
             bs <- B.readFile f
             let inputs =

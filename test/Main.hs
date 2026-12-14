@@ -42,6 +42,7 @@ main = do
             , sax
             , compact
             , ownership
+            , regressions
             , roundTrip
             , conf
             , fuzz
@@ -458,7 +459,8 @@ compact =
                 , "<a>x&amp</a>"
                 , "<a>]]&gt;</a>"
                 , "<a>x]]>y</a>"
-                , "<a>&#x10FFFF;&#9;&#1234;&#x41;&#X41;x\r\n\r\r&lt;&#65536;&#xFFFD;&#xa9;&#xA9;</a>"
+                , "<a>&#x10FFFF;&#9;&#1234;&#x41;x\r\n\r\r&lt;&#65536;&#xFFFD;&#xa9;&#xA9;</a>"
+                , "<a>&#X41;</a>" -- rejected: the x must be lower case
                 , "<a>\r</a>"
                 , "<a>a\rb\r\nc&amp;\r</a>"
                 , "<a>&#38;#38;</a>"
@@ -490,7 +492,8 @@ compact =
                 , "<!DOCTYPE a [<!ENTITY e '<b>'>]><a>&e;</b></a>"
                 , "<!DOCTYPE a [<!ENTITY e '</a>'>]><a>&e;</a>"
                 , "<!DOCTYPE a [<!ENTITY e '<b><c></c>'>]><a>&e;</b></a>"
-                , "<!DOCTYPE a [<!ENTITY f '<c>&#38;</c>'><!ENTITY e '<b>&f;&f;</b>'>]><a>&e;</a>"
+                , "<!DOCTYPE a [<!ENTITY f '<c>&#38;amp;</c>'><!ENTITY e '<b>&f;&f;</b>'>]><a>&e;</a>"
+                , "<!DOCTYPE a [<!ENTITY f '<c>&#38;</c>'><!ENTITY e '<b>&f;&f;</b>'>]><a>&e;</a>" -- rejected: a bare '&'
                 ]
             ]
         , testGroup
@@ -526,7 +529,7 @@ compact =
                 , "<r><\195\169l></\195\169></r>"
                 , B.concat (replicate 2000 "<d>") <> B.concat (replicate 2000 "</d>")
                 ]
-            , testCase "errors agree" $ mapM_ sameErrorAsDom ["<a></b>", "<a>&x;</a>", "<a x='1' x='2'/>", "<a>"]
+            , testGroup "errors agree" [testCase (show d) (sameErrorAsDom d) | d <- ["<a></b>", "<a>&x;</a>", "<a x='1' x='2'/>", "<a>"]]
             ]
         , testCase "Text accessors" $ do
             let check input = do
@@ -586,9 +589,10 @@ numberedAttrs k = B.concat [B.concat [" a", BC.pack (show j), "='", BC.pack (sho
 (same tree, or same error).
 -}
 agreementCases :: String -> [B.ByteString] -> TestTree
-agreementCases label docs = testGroup label [testCase (caseName d) (agreesWithDom d) | d <- docs]
+agreementCases label docs = testGroup label [testCase (caseName k d) (agreesWithDom d) | (k, d) <- zip [1 :: Int ..] docs]
   where
-    caseName d = let n = show d in if length n > 70 then take 66 n ++ "...\"" else n
+    -- numbered, so that two long documents cut to the same prefix differ
+    caseName k d = let n = show d in show k ++ ". " ++ (if length n > 70 then take 66 n ++ "...\"" else n)
 
 --------------------------------------------------------------------------------
 -- Round trip
@@ -693,3 +697,74 @@ inside buf s = not (B.null s) && p >= b && p < b + B.length buf
 -- | All character data of an element, in document order.
 textOf :: Element -> B.ByteString
 textOf e = B.concat [t | n <- elementChildren e, t <- case n of NodeText x -> [x]; NodeElement c -> [textOf c]; _ -> []]
+
+--------------------------------------------------------------------------------
+-- Regressions
+
+-- | Bugs found in review, one test each.
+regressions :: TestTree
+regressions =
+    testGroup
+        "regressions"
+        [ testCase "a parameter entity that refers to itself is rejected, not a crash" $ do
+            "<!DOCTYPE a [<!ENTITY % p '&#37;p;'> %p;]><a/>" `failsWith` "recursive reference to entity 'p'"
+            "<!DOCTYPE a [<!ENTITY % p '&#37;q;'><!ENTITY % q '&#37;p;'> %p;]><a/>" `failsWith` "recursive reference"
+        , testCase "nested parameter entities still work" $
+            kids "<!DOCTYPE a [<!ENTITY % q \"<!ENTITY e 'E'>\"><!ENTITY % p '&#37;q;'> %p;]><a>&e;</a>" @?= [NodeText "E"]
+        , testCase "the depth limit applies to parameter entities" $ do
+            let doc = "<!DOCTYPE a [<!ENTITY % q \"<!ENTITY e 'E'>\"><!ENTITY % p '&#37;q;'> %p;]><a>&e;</a>"
+            assertBool "depth 1" (isLeft (parseWith defaultParseOptions{optEntityDepthLimit = 1} doc))
+            assertBool "depth 2" (not (isLeft (parseWith defaultParseOptions{optEntityDepthLimit = 2} doc)))
+        , testCase "the depth limit applies to entities without markup" $ do
+            let doc = "<!DOCTYPE a [<!ENTITY x '&y;'><!ENTITY y 'hello'>]><a>&x;</a>"
+                opts k = defaultParseOptions{optEntityDepthLimit = k}
+            assertBool "DOM, depth 1" (isLeft (parseWith (opts 1) doc))
+            assertBool "compact, depth 1" (isLeft (C.parseWith (opts 1) doc))
+            assertBool "SAX, depth 1" (isLeft (SAX.foldWith (opts 1) SAX.defaultHandler () doc))
+            fmap (elementChildren . docRoot) (parseWith (opts 2) doc) @?= Right [NodeText "hello"]
+        , testCase "a processing instruction starting with 'xml' is not the XML declaration" $ do
+            kids "<?xml-stylesheet encoding=\"some-format\"?><a>x</a>" @?= [NodeText "x"]
+            kids "<?xml-stylesheet type='text/xsl' href='s.xsl'?><a>x</a>" @?= [NodeText "x"]
+            "<?xml version='1.0' encoding='some-format'?><a/>" `failsWith` "unsupported encoding"
+            -- the encoding is found however much whitespace comes before it
+            kids (B.concat ["<?xml version='1.0'", BC.replicate 600 ' ', "encoding='ISO-8859-1'?><a>\233</a>"]) @?= [NodeText (u "\233")]
+        , testCase "name parts after a colon must start like a name" $ do
+            let resolves doc = either (const False) (not . isLeft . resolve) (parse doc)
+            assertBool "p:1foo" (not (resolves "<p:1foo xmlns:p='urn:x'/>"))
+            assertBool "xmlns:1foo" (not (resolves "<a xmlns:1foo='urn:x'/>"))
+            assertBool "p:a1 is fine" (resolves "<p:a1 xmlns:p='urn:x'/>")
+            assertBool "p:\233 is fine" (resolves (u "<p:\233 xmlns:p='urn:x'/>"))
+        , testCase "namespace checks see processing instructions in the internal subset" $ do
+            fmap (fmap (const ()) . resolve) (parse "<!DOCTYPE a [<?p:t x?>]><a/>")
+                @?= Right (Left "colon in processing instruction target: p:t")
+        , testCase "attribute-list definitions need whitespace between them" $ do
+            "<!DOCTYPE a [<!ATTLIST a x CDATA '1'y CDATA '2'>]><a/>" `failsWith` "expected whitespace"
+            fmap (elementAttrs . docRoot) (parse "<!DOCTYPE a [<!ATTLIST a x CDATA '1' y CDATA '2' >]><a/>")
+                @?= Right [Attribute "x" "1", Attribute "y" "2"]
+        , testCase "a CR from a character reference survives in CDATA, comments and PIs" $ do
+            kids "<!DOCTYPE a [<!ENTITY e '<![CDATA[x&#13;y]]>'>]><a>&e;</a>" @?= [NodeCData "x\ry"]
+            kids "<!DOCTYPE a [<!ENTITY e '<!--x&#13;y-->'>]><a>&e;</a>" @?= [NodeComment "x\ry"]
+            kids "<!DOCTYPE a [<!ENTITY e '<?p x&#13;y?>'>]><a>&e;</a>" @?= [NodeInstruction (Instruction "p" "x\ry")]
+            sameAsDom "<!DOCTYPE a [<!ENTITY e '<![CDATA[x&#13;y]]><!--&#13;-->'>]><a>&e;</a>"
+        , testCase "a PUBLIC doctype with an empty system literal renders and parses back" $ do
+            let Right d = parse "<!DOCTYPE a PUBLIC 'example' ''><a/>"
+            parse (render d) @?= Right d
+        , testCase "error lines count CR line ends" $ do
+            let errorLineOf doc = either (Just . errorLine) (const Nothing) (parse doc)
+            errorLineOf "<a>\r</b>" @?= Just 2
+            errorLineOf "<a>\r\n</b>" @?= Just 2
+            errorLineOf "<a>\r\r\n\n</b>" @?= Just 4
+        , testCase "the first attribute repeated later is reported, however many there are" $ do
+            let doc k = B.concat ["<r a='1' b='1'", numberedAttrs k, " b='2' a='2'/>"]
+            mapM_
+                ( \k -> do
+                    doc k `failsWith` "duplicate attribute 'a'"
+                    sameErrorAsDom (doc k)
+                )
+                [0, 8, 9, 20]
+        , testCase "an empty entity makes no SAX text event" $ do
+            let events = SAX.fold SAX.defaultHandler{SAX.onText = \c t -> c ++ [t]} []
+            events "<!DOCTYPE a [<!ENTITY e ''>]><a>&e;</a>" @?= Right []
+            events "<!DOCTYPE a [<!ENTITY e ''>]><a>x&e;y</a>" @?= Right ["xy"]
+            events "<!DOCTYPE a SYSTEM 'x.dtd'><a>&u;</a>" @?= Right []
+        ]

@@ -85,7 +85,6 @@ import Data.Map.Strict qualified as M
 import Data.Primitive.ByteArray
 import Data.Primitive.MutVar
 import Data.Primitive.PrimArray
-import Data.Set qualified as Set
 import Data.Word (Word8)
 import FlatParse.Stateful (
     ParserST,
@@ -369,7 +368,7 @@ content b entityBody base = go base
                                 entityResult n r
                                 go cur
             0x0D -> do
-                lf <- contentLineEnd
+                lf <- lineEnd
                 liftST (textCode b lf)
                 go cur
             -1
@@ -728,7 +727,7 @@ checkAttrs b i = do
                     later (a + 1)
             viaSet = do
                 names <- mapM (\a -> nameAt a >>= uncurry (stored b)) [0 .. count - 1]
-                pure (firstRepeat Set.empty names)
+                pure (firstRepeated names)
         if
             | count < 2 -> pure Nothing
             | count <= smallAttrLimit -> quadratic 0
@@ -736,11 +735,6 @@ checkAttrs b i = do
     case r of
         Nothing -> pure ()
         Just d -> failAt ("duplicate attribute '" ++ BC.unpack d ++ "'")
-  where
-    firstRepeat _ [] = Nothing
-    firstRepeat seen (n : rest)
-        | Set.member n seen = Just n
-        | otherwise = firstRepeat (Set.insert n seen) rest
 
 -- | Byte @j@ of a stored string.
 byteAt :: Builder s -> Int -> Int -> ST s Word8
