@@ -105,9 +105,11 @@ import GHC.Exts (Int (I#), int2Addr#)
 
 import Data.Text qualified as T
 import Text.XML.Fast.Internal.Encoding (toUtf8)
-import Text.XML.Fast.Internal.Lexer hiding (name, prolog)
+import Text.XML.Fast.Internal.Lexer hiding (name)
 import Text.XML.Fast.Internal.Lexer qualified as L
 import Text.XML.Fast.Internal.Prim (matchEndName)
+import Text.XML.Fast.Internal.Prolog (documentEnd, rootOpener)
+import Text.XML.Fast.Internal.Prolog qualified as Prolog
 import Text.XML.Fast.Internal.RawText (decodeInto, decodeRaw)
 import Text.XML.Fast.Internal.Text (utf8Text)
 import Text.XML.Fast.Types hiding (Document (..), Node (..))
@@ -216,7 +218,7 @@ type STParser s = ParserST s Env PErr
 
 document :: Builder s -> STParser s (Prolog, [Misc], Env)
 document b = do
-    (pro, env) <- L.prolog
+    (pro, env) <- Prolog.prolog
     local (const env) do
         rootOpener
         element b

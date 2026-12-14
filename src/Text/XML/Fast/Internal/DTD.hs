@@ -1,0 +1,383 @@
+{-# LANGUAGE TemplateHaskell #-}
+
+{- | The document type declaration: its external identifier and the
+internal subset, whose entity and attribute-list declarations go into the
+parser environment. Only well-formedness is checked; nothing is fetched.
+-}
+module Text.XML.Fast.Internal.DTD (
+    doctypeDecl,
+    subsetNames,
+) where
+
+import Control.Monad (when)
+import Data.ByteString qualified as B
+import Data.ByteString.Char8 qualified as BC
+import Data.Map.Strict qualified as M
+import FlatParse.Stateful hiding (Parser)
+
+import Text.XML.Fast.Internal.Lexer
+import Text.XML.Fast.Types
+
+-- | After @<!DOCTYPE@.
+doctypeDecl :: Bool -> Env -> P (Doctype, Env)
+doctypeDecl standalone env0 = do
+    requireSpace
+    n <- name
+    ext <-
+        ( do
+            space1
+            lookahead ($(string "SYSTEM") <|> $(string "PUBLIC"))
+            Just <$> externalID False
+        )
+            <|> pure Nothing
+    skipSpaces
+    c <- peekByte
+    (subset, env1) <-
+        if c == 0x5B
+            then do
+                skipBytes 1
+                (raw, st) <- withByteString (intSubset (DtdState env0 True False [] [])) (\st raw -> pure (raw, st))
+                expect $(char ']') "']' at end of internal subset"
+                skipSpaces
+                pure (Just raw, (dtdEnv st){envLaxUndeclared = dtdSawPERef st})
+            else pure (Nothing, env0)
+    expect $(char '>') "'>' at end of document type declaration"
+    let lax = not standalone && (envLaxUndeclared env1 || ext /= Nothing)
+        env2 =
+            if optProcessDoctype (envOpts env0)
+                then env1{envLaxUndeclared = lax}
+                else env0
+    pure (Doctype n ext subset, env2)
+
+-- | Accumulated state while processing the internal subset.
+data DtdState = DtdState
+    { dtdEnv :: Env
+    {- ^ the declarations read so far, in the tables of an 'Env' (its
+    expansion state is not used: see 'withDeclarations')
+    -}
+    , dtdProcess :: Bool
+    {- ^ becomes False after a reference to a parameter entity that was not
+    read; later entity and attribute-list declarations are then ignored
+    (XML 1.0 §5.1)
+    -}
+    , dtdSawPERef :: Bool
+    , dtdNotations :: [B.ByteString]
+    , dtdTargets :: [B.ByteString]
+    -- ^ targets of the processing instructions in the subset
+    }
+
+-- | Markup declarations until @]@ (not consumed) or end of input.
+intSubset :: DtdState -> P DtdState
+intSubset st = do
+    skipSpaces
+    c <- peekByte
+    case c of
+        0x5D -> pure st
+        -1 -> pure st
+        0x25 -> do
+            skipBytes 1
+            n <- name
+            expect $(char ';') "';' after parameter entity reference"
+            st <- pure st{dtdSawPERef = True}
+            case M.lookup n (envParams (dtdEnv st)) of
+                Just (InternalEntity t _) | dtdProcess st -> do
+                    st' <- withDeclarations st (withEntityText n t (intSubset st))
+                    intSubset st'
+                Just _ -> intSubset st{dtdProcess = False}
+                Nothing -> intSubset st{dtdProcess = False}
+        _ -> do
+            st' <- withDeclarations st (markupDecl st)
+            intSubset st'
+
+{- | Run a parser with the declarations read so far. Only the declaration
+tables come from the 'DtdState': the state of entity expansion (which
+entities are being expanded, whether the input is replacement text) is
+the current one, so that a parameter entity cannot recurse unnoticed.
+-}
+withDeclarations :: DtdState -> P a -> P a
+withDeclarations st p =
+    local (\cur -> (dtdEnv st){envActive = envActive cur, envInEntity = envInEntity cur}) p
+
+markupDecl :: DtdState -> P DtdState
+markupDecl st =
+    $( switch
+        [|
+            case _ of
+                "<!--" -> comment >> pure st
+                "<?" -> instruction >>= \i -> pure st{dtdTargets = piTarget i : dtdTargets st}
+                "<!ENTITY" -> entityDecl st
+                "<!ATTLIST" -> attlistDecl st
+                "<!ELEMENT" -> elementDecl >> pure st
+                "<!NOTATION" -> notationDecl >>= \n -> pure st{dtdNotations = n : dtdNotations st}
+                _ -> failAt "expected a markup declaration in the internal subset"
+            |]
+     )
+
+endDecl :: P ()
+endDecl = skipSpaces >> expect $(char '>') "'>' at end of declaration"
+
+{- | @SYSTEM "..."@ or @PUBLIC "..." "..."@. With @allowPublicOnly@ (notations)
+the system literal after a public identifier is optional.
+-}
+externalID :: Bool -> P ExternalID
+externalID allowPublicOnly =
+    ($(string "SYSTEM") >> requireSpace >> SystemID <$> quotedRaw)
+        <|> ( $(string "PUBLIC") >> requireSpace >> do
+                pub <- quoted (BC.all isPubid) "public identifier"
+                if allowPublicOnly
+                    then
+                        ( do
+                            space1
+                            q <- peekByte
+                            if q == 0x22 || q == 0x27 then PublicID pub <$> quotedRaw else pure (PublicID pub "")
+                        )
+                            <|> pure (PublicID pub "")
+                    else requireSpace >> PublicID pub <$> quotedRaw
+            )
+        <|> failAt "expected 'SYSTEM' or 'PUBLIC'"
+  where
+    isPubid c =
+        c == ' '
+            || c == '\r'
+            || c == '\n'
+            || (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c `elem` ("-'()+,./:=?;!*#@$_%" :: String)
+
+-- | After @<!ENTITY@.
+entityDecl :: DtdState -> P DtdState
+entityDecl st = do
+    requireSpace
+    isPE <- ($(char '%') >> requireSpace >> pure True) <|> pure False
+    n <- name
+    requireSpace
+    q <- peekByte
+    ent <-
+        if q == 0x22 || q == 0x27
+            then do
+                v <- entityValue
+                pure (InternalEntity v (B.notElem 0x3C v && B.notElem 0x26 v))
+            else do
+                _ <- externalID False
+                ndata <-
+                    if isPE
+                        then pure False
+                        else
+                            (do space1; $(string "NDATA"); requireSpace; _ <- name; pure True) <|> pure False
+                pure (if ndata then UnparsedEntity else ExternalEntity)
+    endDecl
+    if not (dtdProcess st)
+        then pure st
+        else do
+            let env = dtdEnv st
+                -- the first declaration of an entity is binding
+                ins = M.insertWith (\_ old -> old) n ent
+            pure
+                st
+                    { dtdEnv =
+                        if isPE
+                            then env{envParams = ins (envParams env)}
+                            else env{envEntities = ins (envEntities env)}
+                    }
+
+{- | A quoted entity value: character references are expanded, general entity
+references are kept (checked for syntax), parameter entity references are
+rejected (not allowed inside declarations in the internal subset).
+-}
+entityValue :: P B.ByteString
+entityValue = do
+    q <- peekByte
+    skipBytes 1
+    go q []
+  where
+    go q acc = do
+        chunk <- byteStringOf (scan q)
+        let !acc' = if B.null chunk then acc else chunk : acc
+        c <- peekByte
+        case c of
+            _ | c == q -> skipBytes 1 >> pure (B.concat (reverse acc'))
+            0x26 -> do
+                n <- peekByteAt 1
+                if n == 0x23
+                    then do
+                        skipBytes 2
+                        code <- charRef
+                        go q (encodeChar code : acc')
+                    else do
+                        -- general entity references, the predefined ones included,
+                        -- are bypassed: kept verbatim for expansion at use
+                        raw <- byteStringOf do
+                            skipBytes 1
+                            _ <- name
+                            expect $(char ';') "';' after entity reference"
+                        go q (raw : acc')
+            0x25 -> failAt "parameter entity references are not allowed within markup declarations in the internal subset"
+            0x0D -> do
+                skipBytes 1
+                n <- peekByte
+                when (n == 0x0A) (skipBytes 1)
+                go q ("\n" : acc')
+            -1 -> failAt "unterminated entity value"
+            _ -> illegalChar c
+    scan q = do
+        c <- peekByte
+        if c == q || c == 0x26 || c == 0x25 || c == 0x0D || c < 0
+            then pure ()
+            else
+                if c == 0xEF
+                    then checkEF >> scan q
+                    else
+                        if c < 0x20 && c /= 0x09 && c /= 0x0A
+                            then pure ()
+                            else skipBytes 1 >> scan q
+
+-- | After @<!ATTLIST@.
+attlistDecl :: DtdState -> P DtdState
+attlistDecl st = do
+    requireSpace
+    ename <- name
+    defs <- go []
+    if not (dtdProcess st)
+        then pure st
+        else do
+            let env = dtdEnv st
+                existing = M.findWithDefault [] ename (envAttLists env)
+                -- the first declaration of an attribute is binding
+                new = [d | d <- defs, adName d `notElem` map adName existing]
+                merged = existing ++ dedupe new
+            pure st{dtdEnv = env{envAttLists = M.insert ename merged (envAttLists env)}}
+  where
+    dedupe [] = []
+    dedupe (d : ds) = d : dedupe (filter ((/= adName d) . adName) ds)
+    -- after the element name or a definition: '>', or whitespace and then
+    -- '>' or another definition
+    go acc = do
+        c <- peekByte
+        if c == 0x3E
+            then skipBytes 1 >> pure (reverse acc)
+            else do
+                requireSpace
+                c' <- peekByte
+                if c' == 0x3E
+                    then skipBytes 1 >> pure (reverse acc)
+                    else do
+                        n <- name
+                        requireSpace
+                        cdata <- attType
+                        requireSpace
+                        dflt <- defaultDecl
+                        let dflt' = if cdata then dflt else collapseSpaces <$> dflt
+                        go (AttDef n cdata dflt' : acc)
+    attType =
+        $( switch
+            [|
+                case _ of
+                    "CDATA" -> pure True
+                    "IDREFS" -> pure False
+                    "IDREF" -> pure False
+                    "ID" -> pure False
+                    "ENTITY" -> pure False
+                    "ENTITIES" -> pure False
+                    "NMTOKENS" -> pure False
+                    "NMTOKEN" -> pure False
+                    "NOTATION" -> requireSpace >> enumeration name >> pure False
+                    "(" -> skipBytes (-1) >> enumeration nmtoken >> pure False
+                    _ -> failAt "expected an attribute type"
+                |]
+         )
+    enumeration item = do
+        expect $(char '(') "'('"
+        skipSpaces
+        _ <- item
+        let more = do
+                skipSpaces
+                ($(char '|') >> skipSpaces >> item >> more)
+                    <|> expect $(char ')') "')' or '|' in enumeration"
+        more
+    defaultDecl =
+        ($(string "#REQUIRED") >> pure Nothing)
+            <|> ($(string "#IMPLIED") >> pure Nothing)
+            <|> ($(string "#FIXED") >> requireSpace >> Just <$> attValue)
+            <|> (Just <$> attValue)
+
+-- | After @<!ELEMENT@.
+elementDecl :: P ()
+elementDecl = do
+    requireSpace
+    _ <- name
+    requireSpace
+    ($(string "EMPTY") <|> $(string "ANY") <|> contentModel)
+    endDecl
+  where
+    contentModel = do
+        expect $(char '(') "'(', 'EMPTY' or 'ANY' in element declaration"
+        skipSpaces
+        ($(string "#PCDATA") >> mixed) <|> (children >> occurrence)
+    mixed = do
+        skipSpaces
+        ($(char ')') >> (($(char '*')) <|> pure ()))
+            <|> ( do
+                    let names = do
+                            skipSpaces
+                            ($(char '|') >> skipSpaces >> name >> names)
+                                <|> expect $(string ")*") "')*' after mixed content names"
+                    names
+                )
+    -- after '(' and spaces: the rest of a choice or sequence
+    children = do
+        cp
+        skipSpaces
+        c <- peekByte
+        case c of
+            0x29 -> skipBytes 1
+            0x7C -> sepBy 0x7C
+            0x2C -> sepBy 0x2C
+            _ -> failAt "expected ')', '|' or ',' in content model"
+    sepBy sep = do
+        skipBytes 1
+        skipSpaces
+        cp
+        skipSpaces
+        c <- peekByte
+        if c == sep
+            then sepBy sep
+            else
+                if c == 0x29
+                    then skipBytes 1
+                    else failAt "inconsistent or missing separator in content model"
+    cp = do
+        c <- peekByte
+        if c == 0x28
+            then skipBytes 1 >> skipSpaces >> children
+            else () <$ name
+        occurrence
+    occurrence = $(char '?') <|> $(char '*') <|> $(char '+') <|> pure ()
+
+-- | After @<!NOTATION@.
+notationDecl :: P B.ByteString
+notationDecl = do
+    requireSpace
+    n <- name
+    requireSpace
+    _ <- externalID True
+    endDecl
+    pure n
+
+{- | The names declared in an internal subset (as kept in
+'doctypeInternalSubset'), for the namespace checks: the general and
+parameter entities and notations, and the targets of the processing
+instructions. The subset is parsed again, with 'defaultParseOptions'
+(entity expansion limits included); an error is returned as such, not as
+an empty result.
+-}
+subsetNames :: B.ByteString -> Either String ([B.ByteString], [B.ByteString])
+subsetNames raw =
+    case runParser (intSubset (DtdState (initialEnv defaultParseOptions) True False [] [])) (initialEnv defaultParseOptions) 0 raw of
+        OK st _ _ ->
+            Right
+                ( M.keys (envEntities (dtdEnv st)) ++ M.keys (envParams (dtdEnv st)) ++ dtdNotations st
+                , dtdTargets st
+                )
+        Err (PErr _ msg) -> Left msg
+        Fail -> Left "malformed internal subset"

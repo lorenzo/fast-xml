@@ -20,6 +20,7 @@ import FlatParse.Stateful (local)
 
 import Text.XML.Fast.Internal.Encoding (toUtf8)
 import Text.XML.Fast.Internal.Lexer
+import Text.XML.Fast.Internal.Prolog
 import Text.XML.Fast.Types
 
 {- | Callbacks. The accumulator is forced to WHNF after every event.

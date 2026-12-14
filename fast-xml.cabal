@@ -69,6 +69,8 @@ library
     Text.XML.Fast.Internal.Prim
     Text.XML.Fast.Internal.Monad
     Text.XML.Fast.Internal.Lexer
+    Text.XML.Fast.Internal.DTD
+    Text.XML.Fast.Internal.Prolog
     Text.XML.Fast.Internal.Encoding
     Text.XML.Fast.Internal.Text
     Text.XML.Fast.Internal.RawText

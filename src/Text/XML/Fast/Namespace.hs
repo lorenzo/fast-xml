@@ -21,7 +21,7 @@ import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import GHC.Generics (Generic)
 
-import Text.XML.Fast.Internal.Lexer (subsetNames)
+import Text.XML.Fast.Internal.DTD (subsetNames)
 import Text.XML.Fast.Internal.Prim (isNameStartCode)
 import Text.XML.Fast.Types
 
