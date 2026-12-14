@@ -24,6 +24,11 @@ main = do
                        (X.descendantsNamed "title" (X.docRoot doc))
 ```
 
+> **Strings you keep from a parse keep the whole input in memory.** Names, attribute
+> values and text are slices of the input buffer, not copies, so holding on to a single
+> 10-byte string from a 500 MB file keeps all 500 MB alive. Copy what you keep beyond the
+> parse: see [Strings keep the input alive](#strings-keep-the-input-alive).
+
 ## Which API do I use?
 
 | I want | Use |
@@ -36,6 +41,34 @@ main = do
 | a stream (pipe, socket, decompressor) | [`Text.XML.Fast.Stream`](#streams), or the [conduit/streamly adapters](#conduit-and-streamly) |
 
 The examples assume `OverloadedStrings`, and `import qualified Data.ByteString as B`.
+
+## Strings keep the input alive
+
+Every interface returns names, attribute values and text as `ByteString` slices of the input
+wherever no decoding was needed. That is what makes parsing fast, but a slice holds on to its
+whole buffer: the garbage collector frees a buffer only when nothing points into any part of
+it. For the DOM, the compact DOM and SAX, that buffer is the entire input. For streams it is
+the chunk the string came from (usually 64 KB), so the cost there is smaller, but it still adds
+up over many kept strings.
+
+* **No problem:** you parse, use the results, and drop them together with the document.
+* **A leak:** you keep a few values for longer, in a cache, a `Map` of ids or a long-lived
+  record, built from a large document. Each of them pins the entire input.
+
+Copy what outlives the document; copying is cheap next to parsing:
+
+```haskell
+-- one string: B.copy gives it a buffer of its own
+titles doc = map (B.copy . X.textContent) (X.descendantsNamed "title" (X.docRoot doc))
+
+-- a whole subtree: copyElement copies all its strings into one new buffer
+config doc = X.copyElement <$> X.child "config" (X.docRoot doc)
+```
+
+With the compact DOM, copy the strings you take out of it, or convert a subtree with
+`C.toElement` and copy that. In SAX callbacks and stream events, copy in the callback.
+With a [mapped file](#huge-files), a string you keep also keeps the file mapped. A heap
+profile showing a few huge `ARR_WORDS` or pinned buffers is the sign of a kept slice.
 
 ## DOM or compact DOM?
 
@@ -142,8 +175,8 @@ pure SAX fold took 19 s, `SAXIO.fold` 22 s, and `forEachElement` (building each 
 
 * Callbacks run during the parse, so they may already have run for the start of a document
   that turns out to be malformed later. Throw an exception from a callback to stop early.
-* Elements and strings point into the mapped file: use `copyElement` on what you keep
-  (see [below](#keeping-strings-after-parsing)).
+* Elements and strings point into the mapped file: copy what you keep
+  (see [Strings keep the input alive](#strings-keep-the-input-alive)).
 * The whole input is checked to be valid UTF-8 first, an extra fast pass over the file. A
   UTF-16 or ISO-8859-1 file is transcoded to UTF-8 in memory, which needs memory the size of
   the file.
@@ -258,16 +291,6 @@ No external entities are ever fetched (no XXE). Entity expansion is capped at th
 and quadratic blowup. Entity nesting is capped at 64. Change them in `ParseOptions`
 (`optEntityExpansionLimit`, `optEntityExpansionRatio`, `optEntityDepthLimit`) with any
 `...With` function.
-
-## Keeping strings after parsing
-
-Strings that needed no decoding are slices of the input, so keeping one keeps the whole input
-alive. Copy what you keep once you're done with the document (this applies to every API):
-
-```haskell
-titles doc = map (B.copy . X.textContent) (X.descendantsNamed "title" (X.docRoot doc))
-config doc = X.copyElement <$> X.child "config" (X.docRoot doc)  -- one copy for the subtree
-```
 
 ## Conformance
 
