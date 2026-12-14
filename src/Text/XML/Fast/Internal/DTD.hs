@@ -11,6 +11,7 @@ module Text.XML.Fast.Internal.DTD (
 
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
+import Data.List qualified as List
 import Data.Map.Strict qualified as M
 import FlatParse.Stateful hiding (Parser)
 
@@ -35,7 +36,8 @@ doctypeDecl standalone env0 = do
         if c == 0x5B
             then do
                 skipBytes 1
-                (raw, st) <- withByteString (intSubset (DtdState (declsOf env0) True False [] [])) (\st raw -> pure (raw, st))
+                let st0 = (newState (declsOf env0)){dtdStandalone = standalone, dtdExternal = ext /= Nothing}
+                (raw, st) <- withByteString (intSubset st0) (\st raw -> pure (raw, st))
                 expect $(char ']') "']' at end of internal subset"
                 skipSpaces
                 pure (Just raw, (withDecls (dtdDecls st) env0){envLaxUndeclared = dtdSawPERef st})
@@ -56,7 +58,7 @@ cannot replace the state of entity expansion along with the declarations
 data Decls = Decls
     { declEntities :: M.Map B.ByteString Entity
     , declParams :: M.Map B.ByteString Entity
-    , declAttLists :: M.Map B.ByteString [AttDef]
+    , declAttLists :: M.Map B.ByteString AttList
     }
 
 declsOf :: Env -> Decls
@@ -72,17 +74,33 @@ data DtdState = DtdState
     -- ^ the declarations read so far
     , dtdProcess :: Bool
     {- ^ becomes False after a reference to a parameter entity that was not
-    read; later entity and attribute-list declarations are then ignored
-    (XML 1.0 §5.1)
+    read, unless the document is standalone; later entity and
+    attribute-list declarations are then ignored (XML 1.0 §5.1)
     -}
     , dtdSawPERef :: Bool
+    , dtdStandalone :: Bool
+    -- ^ the XML declaration says @standalone="yes"@
+    , dtdExternal :: Bool
+    -- ^ the document type declaration names an external subset
     , dtdNotations :: [B.ByteString]
     {- ^ notation names, declared or used (@NDATA@, @NOTATION@ attribute
-    types), for the namespace checks
+    types), and the names of entity declarations that were ignored, for
+    the namespace checks
     -}
     , dtdTargets :: [B.ByteString]
     -- ^ targets of the processing instructions in the subset
     }
+
+-- | The state before the first declaration, with these declarations.
+newState :: Decls -> DtdState
+newState d = DtdState d True False False False [] []
+
+{- | Whether a reference to an undeclared entity is skipped rather than an
+error, as in 'envLaxUndeclared', at this point of the subset: there may
+be declarations we did not read, and the document is not standalone.
+-}
+laxHere :: DtdState -> Bool
+laxHere st = not (dtdStandalone st) && (dtdExternal st || dtdSawPERef st)
 
 -- | Markup declarations until @]@ (not consumed) or end of input.
 intSubset :: DtdState -> P DtdState
@@ -103,11 +121,14 @@ intSubset st = do
                     -- recursion check: their names are separate
                     st' <- withDeclarations st (withEntityText ("%" <> n) t (intSubset st))
                     intSubset st'
-                Just _ -> intSubset st{dtdProcess = False}
-                Nothing -> intSubset st{dtdProcess = False}
+                Just _ -> intSubset (unread st)
+                Nothing -> intSubset (unread st)
         _ -> do
             st' <- withDeclarations st (markupDecl st)
             intSubset st'
+  where
+    -- after a parameter entity reference that was not read: §5.1
+    unread s = s{dtdProcess = dtdProcess s && dtdStandalone s}
 
 {- | Run a parser with the declarations read so far. Only the declaration
 tables change: the state of entity expansion (which entities are being
@@ -196,7 +217,8 @@ entityDecl st = do
     endDecl
     let withNotation = st{dtdNotations = maybe id (:) notation (dtdNotations st)}
     if not (dtdProcess st)
-        then pure withNotation
+        then -- not declared, but its name must still meet the namespace constraints
+            pure withNotation{dtdNotations = n : dtdNotations withNotation}
         else do
             let d = dtdDecls st
                 -- the first declaration of an entity is binding
@@ -269,14 +291,11 @@ attlistDecl st = do
         then pure withNotations
         else do
             let d = dtdDecls st
-                existing = M.findWithDefault [] ename (declAttLists d)
+                existing = M.findWithDefault emptyAttList ename (declAttLists d)
                 -- the first declaration of an attribute is binding
-                new = [d | d <- defs, adName d `notElem` map adName existing]
-                merged = existing ++ dedupe new
+                !merged = List.foldl' (flip addAttDef) existing defs
             pure withNotations{dtdDecls = d{declAttLists = M.insert ename merged (declAttLists d)}}
   where
-    dedupe [] = []
-    dedupe (d : ds) = d : dedupe (filter ((/= adName d) . adName) ds)
     -- after the element name or a definition: '>', or whitespace and then
     -- '>' or another definition
     -- also collects the notation names of NOTATION types
@@ -332,8 +351,11 @@ attlistDecl st = do
     defaultDecl =
         ($(string "#REQUIRED") >> pure Nothing)
             <|> ($(string "#IMPLIED") >> pure Nothing)
-            <|> ($(string "#FIXED") >> requireSpace >> Just <$> attValue)
-            <|> (Just <$> attValue)
+            <|> ($(string "#FIXED") >> requireSpace >> Just <$> defaultValue)
+            <|> (Just <$> defaultValue)
+    -- a reference to an entity that may be declared where we did not read
+    -- is skipped, as in content
+    defaultValue = local (\e -> e{envLaxUndeclared = laxHere st}) attValue
 
 -- | After @<!ELEMENT@.
 elementDecl :: P ()
@@ -401,13 +423,13 @@ notationDecl = do
 {- | The names declared in an internal subset (as kept in
 'doctypeInternalSubset'), for the namespace checks: the general and
 parameter entities and notations, and the targets of the processing
-instructions. The subset is parsed again, with 'defaultParseOptions'
-(entity expansion limits included); an error is returned as such, not as
-an empty result.
+instructions. The subset is parsed again, with the given options (entity
+expansion limits included); an error is returned as such, not as an
+empty result.
 -}
-subsetNames :: B.ByteString -> Either String ([B.ByteString], [B.ByteString])
-subsetNames raw =
-    case runParser (intSubset (DtdState (declsOf env0) True False [] [])) env0 0 raw of
+subsetNames :: ParseOptions -> B.ByteString -> Either String ([B.ByteString], [B.ByteString])
+subsetNames opts raw =
+    case runParser (intSubset (newState (declsOf env0))) env0 0 raw of
         OK st _ _ ->
             Right
                 ( M.keys (declEntities (dtdDecls st)) ++ M.keys (declParams (dtdDecls st)) ++ dtdNotations st
@@ -416,4 +438,4 @@ subsetNames raw =
         Err (PErr _ msg) -> Left msg
         Fail -> Left "malformed internal subset"
   where
-    env0 = initialEnv defaultParseOptions
+    env0 = initialEnv opts (B.length raw)

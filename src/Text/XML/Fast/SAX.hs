@@ -27,9 +27,9 @@ module Text.XML.Fast.SAX (
 import Data.ByteString qualified as B
 
 import FlatParse.Stateful qualified as FP
-import Text.XML.Fast.Internal.Encoding (toUtf8)
+import Text.XML.Fast.Internal.Encoding (prepare)
 
-import Text.XML.Fast.Internal.Monad (Env, PErr, initialEnv, runTop)
+import Text.XML.Fast.Internal.Monad (Env, PErr, runTop)
 import Text.XML.Fast.Internal.SAX
 import Text.XML.Fast.Types
 
@@ -73,7 +73,9 @@ fold = foldWith defaultParseOptions
 
 -- | 'fold' with the given options.
 foldWith :: ParseOptions -> Handler s -> s -> B.ByteString -> Either XmlError s
-foldWith opts h s0 input = toUtf8 input >>= runTop (document (events h) s0) (initialEnv opts)
+foldWith opts h s0 input = do
+    (env, bytes, fix) <- prepare opts input
+    either (Left . fix) Right (runTop (document (events h) s0) env bytes)
 {-# INLINE foldWith #-}
 
 events :: Handler s -> Events (FP.Parser Env PErr) s
@@ -121,7 +123,8 @@ foldElements = foldElementsWith defaultParseOptions
 -- | 'foldElements' with the given options.
 foldElementsWith ::
     ParseOptions -> (Int -> B.ByteString -> Bool) -> (s -> Element -> s) -> s -> B.ByteString -> Either XmlError s
-foldElementsWith opts select f s0 input =
-    toUtf8 input >>= runTop (document ev s0) (initialEnv opts)
+foldElementsWith opts select f s0 input = do
+    (env, bytes, fix) <- prepare opts input
+    either (Left . fix) Right (runTop (document ev s0) env bytes)
   where
     ev = noEvents{evSelect = select, evSubtree = \s e -> pure $! f s e}

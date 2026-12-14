@@ -83,7 +83,7 @@ module Text.XML.Fast.Compact (
     toDocument,
 ) where
 
-import Control.Monad (unless, when)
+import Control.Monad (foldM, unless, when)
 import Control.Monad.ST (ST, runST)
 import Control.Monad.ST.Unsafe (unsafeIOToST, unsafeSTToIO)
 import Data.Bits (shiftR, (.&.), (.|.))
@@ -91,6 +91,7 @@ import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Internal qualified as BI
 import Data.ByteString.Unsafe qualified as BU
+import Data.Foldable (toList)
 import Data.Map.Strict qualified as M
 import Data.Primitive.ByteArray
 import Data.Primitive.MutVar
@@ -114,7 +115,7 @@ import Foreign.Ptr (Ptr, castPtr, minusPtr, nullPtr, plusPtr)
 import GHC.Exts (Int (I#), int2Addr#)
 
 import Data.Text qualified as T
-import Text.XML.Fast.Internal.Encoding (toUtf8)
+import Text.XML.Fast.Internal.Encoding (prepare)
 import Text.XML.Fast.Internal.Lexer hiding (name)
 import Text.XML.Fast.Internal.Lexer qualified as L
 import Text.XML.Fast.Internal.Prim (matchEndName)
@@ -243,22 +244,23 @@ parse :: B.ByteString -> Either XmlError Document
 parse = parseWith defaultParseOptions
 
 parseWith :: ParseOptions -> B.ByteString -> Either XmlError Document
-parseWith opts input = case toUtf8 input of
+parseWith opts input = case prepare opts input of
     Left err -> Left err
-    Right bs -> runST do
+    Right (env0, bs, fix) -> runST do
         b <- newBuilder bs
-        r <- runParserST (document b) (initialEnv opts) 0 bs
+        r <- runParserST (document b) env0 0 bs
         case r of
             OK (pro, epi, env) _ _ -> Right <$> finish b pro epi env
-            Err (PErr pos msg) -> pure (Left (mkError bs (B.length bs - pos) msg))
-            Fail -> pure (Left (mkError bs 0 "malformed document"))
+            Err (PErr pos msg) -> pure (Left (fix (mkError bs (B.length bs - pos) msg)))
+            Fail -> pure (Left (fix (mkError bs 0 "malformed document")))
 
 -- | The shared lexer, run in the builder's 'ST' thread.
 type STParser s = ParserST s Env PErr
 
 document :: Builder s -> STParser s (Prolog, [Misc], Env)
 document b = do
-    (pro, env) <- Prolog.prolog
+    (pro, env0) <- Prolog.prolog
+    env <- liftST (prepareDecls b env0)
     local (const env) do
         rootOpener
         element b
@@ -285,13 +287,13 @@ startElement b parent = do
     env <- ask
     if M.null (envAttLists env)
         then do
-            i <- liftST (openElement b n [] parent)
+            i <- liftST (openElement b M.empty n [] parent)
             startTagWith (\an av -> liftST (addAttr b i an av)) (checkAttrs b i)
             pure i
         else do
             -- DTD attribute defaults and normalisation: the list-based path
             as <- startTagAttrs n
-            liftST (openElement b n as parent)
+            liftST (openElement b (envStored env) n as parent)
 {-# INLINE startElement #-}
 
 {- | After @</@: the end tag of the open element @i@. A name stored as a
@@ -401,7 +403,7 @@ content b entityBody base = go base
                             then countExpansion (B.length txt) >> liftST (textBS b txt) >> go cur
                             else do
                                 env <- ask
-                                liftST (materialize b (envEntities env))
+                                liftST (materialize b (envPlain env))
                                 (env', cnt) <- enterEntity n txt
                                 r <- liftST (runParserST (content b True cur <* entityEnd) env' cnt txt)
                                 entityResult n r
@@ -473,6 +475,38 @@ data Builder s = Builder
     -}
     }
 
+{- | Once the prolog is read and the declarations are known, set the fields
+of the environment kept for the compact DOM: the plain entities that
+'materialize' decodes with ('envPlain'), and where the attribute names and
+default values declared in the DTD that are not slices of the input are
+stored ('envStored', by address and length), so that each is copied to
+the side buffer once and not once per element it is added to. The strings
+are those of the 'Env', alive for the whole parse, so an address cannot
+be reused.
+-}
+prepareDecls :: Builder s -> Env -> ST s Env
+prepareDecls b env
+    | M.null (envEntities env) && M.null (envAttLists env) = pure env
+    | otherwise = do
+        let plain = M.mapMaybe (\case InternalEntity t True -> Just t; _ -> Nothing) (envEntities env)
+            strs = [x | al <- M.elems (envAttLists env), Attribute n v <- toList (alDefaults al), x <- [n, v]]
+            store known x
+                | B.null x || inputSlice b x || M.member (addressKey x) known = pure known
+                | otherwise = do
+                    StrRef ref <- strRef b x
+                    pure (M.insert (addressKey x) ref known)
+        stored <- foldM store M.empty strs
+        pure env{envPlain = plain, envStored = stored}
+
+addressKey :: B.ByteString -> (Int, Int)
+addressKey (BI.BS fp len) = (unsafeForeignPtrToPtr fp `minusPtr` nullPtr, len)
+
+-- | Whether a string is a slice of the input.
+inputSlice :: Builder s -> B.ByteString -> Bool
+inputSlice b (BI.BS fp len) = p >= bBase b && p + len <= bBase b + B.length (bInput b)
+  where
+    p = unsafeForeignPtrToPtr fp `minusPtr` nullPtr
+
 -- | Slots of 'bState': words of the node array in use.
 nodesUsedSlot :: Int
 nodesUsedSlot = 0
@@ -528,17 +562,31 @@ reserve b k = do
 it, otherwise a copy in the side buffer.
 -}
 strRef :: Builder s -> B.ByteString -> ST s StrRef
-strRef b bs@(BI.BS fp len)
+strRef = strRefKnown M.empty
+{-# INLINE strRef #-}
+
+-- | 'strRef', reusing a string already stored ('envStored').
+strRefKnown :: M.Map (Int, Int) Int -> Builder s -> B.ByteString -> ST s StrRef
+strRefKnown known b bs@(BI.BS fp len)
     | len == 0 = pure (inputRef 0)
     | p >= bBase b && p + len <= bBase b + B.length (bInput b) = pure (inputRef (p - bBase b))
-    | otherwise = do
-        used <- readPrimArray (bState b) sideUsedSlot
-        side <- ensureSide b (used + len)
-        copyIn side used bs
-        writePrimArray (bState b) sideUsedSlot (used + len)
-        pure (sideRef used)
+    | otherwise = storeString known b bs
   where
     p = unsafeForeignPtrToPtr fp `minusPtr` nullPtr
+{-# INLINE strRefKnown #-}
+
+-- | A string that is not a slice of the input: reuse it or copy it.
+storeString :: M.Map (Int, Int) Int -> Builder s -> B.ByteString -> ST s StrRef
+storeString known b bs@(BI.BS fp len) =
+    case if M.null known then Nothing else M.lookup (unsafeForeignPtrToPtr fp `minusPtr` nullPtr, len) known of
+        Just ref -> pure (StrRef ref)
+        Nothing -> do
+            used <- readPrimArray (bState b) sideUsedSlot
+            side <- ensureSide b (used + len)
+            copyIn side used bs
+            writePrimArray (bState b) sideUsedSlot (used + len)
+            pure (sideRef used)
+{-# NOINLINE storeString #-}
 
 {- | Make sure the side buffer can hold @need@ bytes. Like 'reserve', this
 can replace the buffer.
@@ -659,8 +707,8 @@ emitDeferredText b off len
 {- | If the open text record is deferred, decode it into the side buffer so
 that more text can be appended to it.
 -}
-materialize :: Builder s -> M.Map B.ByteString Entity -> ST s ()
-materialize b ents = do
+materialize :: Builder s -> M.Map B.ByteString B.ByteString -> ST s ()
+materialize b simple = do
     prev <- readPrimArray (bState b) openTextSlot
     unless (prev == noOpenText) do
         arr <- readMutVar (bNodes b)
@@ -669,8 +717,7 @@ materialize b ents = do
             -- deferred text is always a slice of the input
             ref <- readRef arr (prev + 1)
             len <- readPrimArray arr (prev + 2)
-            let simple = M.mapMaybe (\case InternalEntity t True -> Just t; _ -> Nothing) ents
-                t = decodeRaw simple (BU.unsafeTake len (BU.unsafeDrop (inputOffsetOf ref) (bInput b)))
+            let t = decodeRaw simple (BU.unsafeTake len (BU.unsafeDrop (inputOffsetOf ref) (bInput b)))
             o <- strRef b t
             arr' <- readMutVar (bNodes b)
             writePrimArray arr' prev TagText
@@ -703,8 +750,11 @@ emitPI b (DOM.Instruction t d) = do
     writePrimArray arr (i + 4) (B.length d)
     noText b
 
-openElement :: Builder s -> B.ByteString -> [Attribute] -> Int -> ST s Int
-openElement b n as parent = do
+{- | Write the record of an element with these attributes. Strings in
+@known@ ('envStored') are not copied again.
+-}
+openElement :: Builder s -> M.Map (Int, Int) Int -> B.ByteString -> [Attribute] -> Int -> ST s Int
+openElement b known n as parent = do
     no <- strRef b n
     let k = length as
     (arr0, i) <- reserve b (5 + 4 * k)
@@ -715,8 +765,8 @@ openElement b n as parent = do
     writePrimArray arr0 (i + 4) parent
     let go _ [] = pure ()
         go j (Attribute an av : rest) = do
-            ao <- strRef b an
-            vo <- strRef b av
+            ao <- strRefKnown known b an
+            vo <- strRefKnown known b av
             arr <- readMutVar (bNodes b)
             writeRef arr j ao
             writePrimArray arr (j + 1) (B.length an)
@@ -840,8 +890,7 @@ finish b pro epi env = do
             else do
                 mba <- readMutVar (bSide b)
                 unsafeIOToST $ BI.create sideLen \ptr -> unsafeSTToIO (copyMutableByteArrayToPtr ptr mba 0 sideLen)
-    let ents = M.mapMaybe (\case InternalEntity t True -> Just t; _ -> Nothing) (envEntities env)
-    pure (Document (bInput b) side nodes pro epi ents)
+    pure (Document (bInput b) side nodes pro epi (envPlain env))
 
 --------------------------------------------------------------------------------
 -- Access

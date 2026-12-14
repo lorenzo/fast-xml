@@ -8,8 +8,8 @@ module Text.XML.Fast.Parser (
 import Data.ByteString qualified as B
 
 import Text.XML.Fast.Internal.DOM (document)
-import Text.XML.Fast.Internal.Encoding (toUtf8)
-import Text.XML.Fast.Internal.Monad (initialEnv, runTop)
+import Text.XML.Fast.Internal.Encoding (prepare)
+import Text.XML.Fast.Internal.Monad (runTop)
 import Text.XML.Fast.Types
 
 {- | Parse a complete document with 'defaultParseOptions'.
@@ -21,7 +21,9 @@ parse :: B.ByteString -> Either XmlError Document
 parse = parseWith defaultParseOptions
 
 parseWith :: ParseOptions -> B.ByteString -> Either XmlError Document
-parseWith opts input = toUtf8 input >>= runTop document (initialEnv opts)
+parseWith opts input = do
+    (env, bytes, fix) <- prepare opts input
+    either (Left . fix) Right (runTop document env bytes)
 
 {- | Parse just the root element of a document, skipping prolog and epilog
 details. Convenience wrapper around 'parse'.

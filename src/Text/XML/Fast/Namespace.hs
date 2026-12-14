@@ -10,6 +10,7 @@ module Text.XML.Fast.Namespace (
     NAttribute (..),
     NNode (..),
     resolve,
+    resolveWith,
     resolveElement,
     xmlNamespace,
     xmlnsNamespace,
@@ -19,6 +20,8 @@ import Control.DeepSeq (NFData)
 import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
+import Data.Map.Strict qualified as M
+import Data.Set qualified as S
 import GHC.Generics (Generic)
 
 import Text.XML.Fast.Internal.DTD (subsetNames)
@@ -73,14 +76,22 @@ xmlnsNamespace = "http://www.w3.org/2000/xmlns/"
 constraints outside the root: no colons in processing instruction targets
 (in the internal subset too) or in entity and notation names declared in
 the internal subset.
+
+The internal subset is read again for those names, with
+'defaultParseOptions': use 'resolveWith' for a document that needed other
+limits to parse.
 -}
 resolve :: Document -> Either String NElement
-resolve (Document pro root epi) = do
+resolve = resolveWith defaultParseOptions
+
+-- | 'resolve', reading the internal subset with the given options.
+resolveWith :: ParseOptions -> Document -> Either String NElement
+resolveWith opts (Document pro root epi) = do
     mapM_ misc (prologBefore pro ++ prologAfter pro ++ epi)
     case prologDoctype pro >>= doctypeInternalSubset of
         Nothing -> pure ()
         Just sub -> do
-            (names, targets) <- either (Left . ("cannot read the internal subset: " ++)) Right (subsetNames sub)
+            (names, targets) <- either (Left . ("cannot read the internal subset: " ++)) Right (subsetNames opts sub)
             case filter (BC.elem ':') names of
                 n : _ -> Left ("colon in entity or notation name: " ++ BC.unpack n)
                 [] -> pure ()
@@ -97,11 +108,11 @@ resolve (Document pro root epi) = do
 than the built-in @xml@ prefix).
 -}
 resolveElement :: Element -> Either String NElement
-resolveElement = go [(Just "xml", xmlNamespace)]
+resolveElement = go (M.singleton (Just "xml") xmlNamespace)
   where
     go scope (Element n attrs kids) = do
         decls <- traverse declaration [a | a <- attrs, isDecl (attrName a)]
-        let scope' = decls ++ scope
+        let scope' = if null decls then scope else M.union (M.fromList decls) scope
         ename <- qualify True scope' n
         nattrs <-
             traverse
@@ -141,13 +152,13 @@ resolveElement = go [(Just "xml", xmlNamespace)]
                     | otherwise -> pure (Just p, v)
 
     qualify isElem scope n = case BC.elemIndex ':' n of
-        Nothing -> pure $ QName (if isElem then nonEmpty (lookup Nothing scope) else Nothing) n Nothing
+        Nothing -> pure $ QName (if isElem then nonEmpty (M.lookup Nothing scope) else Nothing) n Nothing
         Just i -> do
             let p = B.take i n
                 l = B.drop (i + 1) n
             checkNCName p
             checkNCName l
-            case lookup (Just p) scope of
+            case M.lookup (Just p) scope of
                 Just uri -> pure (QName (Just uri) l (Just p))
                 Nothing -> Left ("undeclared namespace prefix '" ++ BC.unpack p ++ "'")
 
@@ -165,8 +176,11 @@ resolveElement = go [(Just "xml", xmlNamespace)]
     checkUnique as = case dup (map naName as) of
         Nothing -> pure ()
         Just q -> Left ("duplicate attribute {" ++ maybe "" BC.unpack (qnNamespace q) ++ "}" ++ BC.unpack (qnLocal q))
-    dup [] = Nothing
-    dup (q : qs) = if q `elem` qs then Just q else dup qs
+    dup = dupFrom S.empty
+    dupFrom _ [] = Nothing
+    dupFrom seen (q : qs)
+        | S.member q seen = Just q
+        | otherwise = dupFrom (S.insert q seen) qs
 
 -- | The first code point of a non-empty UTF-8 string.
 firstCodePoint :: B.ByteString -> Int

@@ -20,6 +20,9 @@ module Text.XML.Fast.Internal.Lexer (
     Env (..),
     Entity (..),
     AttDef (..),
+    AttList (..),
+    emptyAttList,
+    addAttDef,
     initialEnv,
     failAt,
     runTop,
@@ -78,8 +81,10 @@ import Data.Bits (shiftR, (.&.), (.|.))
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.Char (ord, toLower)
+import Data.Foldable (toList)
 import Data.Map.Strict qualified as M
 import Data.Primitive.SmallArray (SmallArray, indexSmallArray, smallArrayFromList)
+import Data.Sequence qualified as Seq
 import Data.Set qualified as S
 import Data.Word (Word8)
 import FlatParse.Stateful hiding (Parser)
@@ -464,7 +469,14 @@ startTagAttrs :: B.ByteString -> P [Attribute]
 startTagAttrs ename = do
     attrs <- go []
     env <- ask
-    pure $! if M.null (envAttLists env) then attrs else applyAttDefs env ename attrs
+    if M.null (envAttLists env)
+        then pure attrs
+        else case M.lookup ename (envAttLists env) of
+            Nothing -> pure attrs
+            Just al -> do
+                let (attrs', k) = applyAttDefs al attrs
+                countDefaults k
+                pure attrs'
   where
     go acc =
         moreAttributes >>= \case
@@ -592,18 +604,24 @@ firstRepeated = go S.empty Nothing . reverse
         | S.member n seen = go seen (Just n) rest
         | otherwise = go (S.insert n seen) found rest
 
-applyAttDefs :: Env -> B.ByteString -> [Attribute] -> [Attribute]
-applyAttDefs env ename attrs = case M.lookup ename (envAttLists env) of
-    Nothing -> attrs
-    Just defs ->
-        let norm (Attribute n v) = case lookupDef n defs of
+{- | Apply the declarations of an element type to the attributes of one of
+its start tags: normalise the values of those not declared CDATA, and add
+those with a default that are absent. Also returns the bytes added.
+-}
+applyAttDefs :: AttList -> [Attribute] -> ([Attribute], Int)
+applyAttDefs al attrs
+    | null attrs = (toList (alDefaults al), alDefaultBytes al)
+    | otherwise =
+        let attrs'
+                | alNormalise al = map norm attrs
+                | otherwise = attrs
+            norm a@(Attribute n v) = case M.lookup n (alDefs al) of
                 Just d | not (adCData d) -> Attribute n (collapseSpaces v)
-                _ -> Attribute n v
-            present = map attrName attrs
-            defaults = [Attribute (adName d) v | d <- defs, Just v <- [adDefault d], adName d `notElem` present]
-         in map norm attrs ++ defaults
-  where
-    lookupDef n = foldr (\d r -> if adName d == n then Just d else r) Nothing
+                _ -> a
+            present = S.fromList (map attrName attrs)
+            added = [a | a <- toList (alDefaults al), not (S.member (attrName a) present)]
+            !k = sum [B.length n + B.length v | Attribute n v <- added]
+         in if Seq.null (alDefaults al) then (attrs', 0) else (attrs' ++ added, k)
 
 collapseSpaces :: B.ByteString -> B.ByteString
 collapseSpaces v
@@ -630,6 +648,8 @@ endTag n = do
         else do
             setPos (Pos start)
             actual <- name <|> pure ""
+            -- the right name, followed by something else than '>'
+            when (actual == n) endTagTail
             err
                 ( PErr
                     start

@@ -1,8 +1,7 @@
 {- | The parser type shared by the three front ends, its environment and
 errors, and the bookkeeping of entity expansion: recursion and depth
 checks, and the expansion counter (flatparse's 'Int' state), which counts
-the bytes of replacement text inserted so far against
-'optEntityExpansionLimit'.
+the bytes of replacement text inserted so far against 'envExpansionLimit'.
 -}
 module Text.XML.Fast.Internal.Monad (
     -- * Parser type
@@ -11,6 +10,9 @@ module Text.XML.Fast.Internal.Monad (
     Env (..),
     Entity (..),
     AttDef (..),
+    AttList (..),
+    emptyAttList,
+    addAttDef,
     initialEnv,
     failAt,
     expect,
@@ -25,6 +27,7 @@ module Text.XML.Fast.Internal.Monad (
     entityEnd,
     entityResult,
     countExpansion,
+    countDefaults,
 ) where
 
 import Control.Monad (when)
@@ -32,6 +35,7 @@ import Data.Bits ((.&.))
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.Map.Strict qualified as M
+import Data.Sequence qualified as Seq
 import FlatParse.Stateful hiding (Parser)
 import FlatParse.Stateful qualified as FP
 
@@ -59,10 +63,37 @@ data AttDef = AttDef
     , adDefault :: (Maybe B.ByteString)
     }
 
+-- | The attributes declared for one element type.
+data AttList = AttList
+    { alDefs :: M.Map B.ByteString AttDef
+    -- ^ by name (the first declaration of an attribute is binding)
+    , alDefaults :: Seq.Seq Attribute
+    -- ^ the attributes with a default value, in the order declared
+    , alDefaultBytes :: Int
+    -- ^ the bytes of 'alDefaults', names and values
+    , alNormalise :: Bool
+    -- ^ some attribute is not CDATA, so its value is normalised further
+    }
+
+emptyAttList :: AttList
+emptyAttList = AttList M.empty Seq.empty 0 False
+
+-- | Declare one more attribute, unless it is declared already.
+addAttDef :: AttDef -> AttList -> AttList
+addAttDef d al
+    | M.member (adName d) (alDefs al) = al
+    | otherwise =
+        AttList
+            { alDefs = M.insert (adName d) d (alDefs al)
+            , alDefaults = maybe (alDefaults al) ((alDefaults al Seq.|>) . Attribute (adName d)) (adDefault d)
+            , alDefaultBytes = alDefaultBytes al + maybe 0 (\v -> B.length (adName d) + B.length v) (adDefault d)
+            , alNormalise = alNormalise al || not (adCData d)
+            }
+
 data Env = Env
     { envEntities :: (M.Map B.ByteString Entity)
     , envParams :: (M.Map B.ByteString Entity)
-    , envAttLists :: (M.Map B.ByteString [AttDef])
+    , envAttLists :: (M.Map B.ByteString AttList)
     , envActive :: [B.ByteString]
     -- ^ entities currently being expanded (recursion detection)
     , envInEntity :: Bool
@@ -79,10 +110,28 @@ data Env = Env
     (§4.1, WFC: Entity Declared) and is skipped
     -}
     , envOpts :: ParseOptions
+    , envExpansionLimit :: Int
+    -- ^ the bytes that may be expanded in this document (see 'optEntityExpansionLimit')
+    , envPlain :: M.Map B.ByteString B.ByteString
+    {- ^ for the compact DOM, which sets it after the prolog: the
+    replacement text of the entities without markup
+    -}
+    , envStored :: M.Map (Int, Int) Int
+    {- ^ for the compact DOM, which sets it after the prolog: where it
+    stored the declared attribute strings that are not slices of the input
+    -}
     }
 
-initialEnv :: ParseOptions -> Env
-initialEnv o = Env M.empty M.empty M.empty [] False False o
+-- | The environment at the start of an input of @len@ bytes.
+initialEnv :: ParseOptions -> Int -> Env
+initialEnv o len = Env M.empty M.empty M.empty [] False False o limit M.empty M.empty
+  where
+    ratio = optEntityExpansionRatio o
+    scaled
+        | ratio <= 0 = 0
+        | len > maxBound `div` ratio = maxBound
+        | otherwise = ratio * len
+    limit = max (optEntityExpansionLimit o) scaled
 
 failAt :: String -> P a
 failAt msg = do
@@ -183,9 +232,22 @@ countExpansion :: Int -> P ()
 countExpansion k = expansionBudget k >>= put
 {-# INLINE countExpansion #-}
 
+{- | Count the attributes added from defaults to one start tag, @k@ bytes,
+against the same limit as entity expansion: a few declarations could
+otherwise add many attributes to each of many elements.
+-}
+countDefaults :: Int -> P ()
+countDefaults k = do
+    env <- ask
+    n <- get
+    let n' = n + k
+    when (n' > envExpansionLimit env) $
+        failAt "attributes added from defaults exceed the expansion limit"
+    put n'
+
 {- | The limits on expanding one more entity, of @k@ bytes, at the current
 nesting: its depth ('optEntityDepthLimit') and the total bytes expanded
-('optEntityExpansionLimit'). Returns the new byte count. Both kinds of
+('envExpansionLimit'). Returns the new byte count. Both kinds of
 expansion go through here, so the two cannot drift apart.
 -}
 expansionBudget :: Int -> P Int
@@ -196,7 +258,7 @@ expansionBudget k = do
         failAt "entity references nested too deeply"
     n <- get
     let n' = n + k
-    when (n' > optEntityExpansionLimit opts) $
+    when (n' > envExpansionLimit env) $
         failAt "entity expansion limit exceeded"
     pure n'
 {-# INLINE expansionBudget #-}

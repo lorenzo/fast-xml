@@ -197,7 +197,10 @@ instance NFData Node where
 -- | A parse error.
 data XmlError = XmlError
     { errorOffset :: Int
-    -- ^ Byte offset into the (UTF-8) input at which the error was detected.
+    {- ^ Byte offset into the input at which the error was detected: into the
+    bytes given to the parser, also when they start with a byte order mark
+    or were transcoded from UTF-16 or ISO-8859-1.
+    -}
     , errorLine :: Int
     -- ^ 1-based line.
     , errorColumn :: Int
@@ -211,9 +214,17 @@ renderError (XmlError _ l c m) = show l ++ ":" ++ show c ++ ": " ++ m
 
 data ParseOptions = ParseOptions
     { optEntityExpansionLimit :: Int
-    {- ^ Maximum total number of bytes of entity replacement text that may be
-    expanded while parsing one document. Guards against \"billion laughs\"
-    and quadratic-blowup attacks. Default: 10 MiB.
+    {- ^ Bytes of entity replacement text that may be expanded while parsing
+    one document, at the least, whatever its size: the limit is the larger
+    of this and 'optEntityExpansionRatio' times the size of the input.
+    Attributes added from @\<!ATTLIST\>@ defaults count too. Guards against
+    \"billion laughs\" and quadratic-blowup attacks, while a large document
+    may use entities in proportion to its size. Default: 10 MiB.
+    -}
+    , optEntityExpansionRatio :: Int
+    {- ^ Bytes that may be expanded per byte of input (see
+    'optEntityExpansionLimit'). Default: 5, so that expanding a document
+    can make it at most about six times larger.
     -}
     , optEntityDepthLimit :: Int
     -- ^ Maximum nesting depth of entity references. Default: 64.
@@ -230,6 +241,7 @@ defaultParseOptions :: ParseOptions
 defaultParseOptions =
     ParseOptions
         { optEntityExpansionLimit = 10 * 1024 * 1024
+        , optEntityExpansionRatio = 5
         , optEntityDepthLimit = 64
         , optProcessDoctype = True
         }

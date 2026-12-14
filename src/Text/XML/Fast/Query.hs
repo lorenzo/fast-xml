@@ -38,7 +38,11 @@ child n e = case childrenNamed n e of
 
 -- | All descendant elements in document order (excluding the element itself).
 descendants :: Element -> [Element]
-descendants e = concatMap (\c -> c : descendants c) (children e)
+descendants e = go e []
+  where
+    -- the descendants of an element, then @rest@: each element is visited
+    -- once, so the cost is linear whatever the depth
+    go x rest = foldr (\n r -> case n of NodeElement c -> c : go c r; _ -> r) rest (elementChildren x)
 
 descendantsNamed :: B.ByteString -> Element -> [Element]
 descendantsNamed n = filter ((== n) . elementName) . descendants
@@ -58,14 +62,15 @@ there is a single piece, it is returned as it is, and may share the input
 buffer: see "Text.XML.Fast#memory".
 -}
 textContent :: Element -> B.ByteString
-textContent = B.concat . go
+textContent e = B.concat (go e [])
   where
-    go e = concatMap node (elementChildren e)
-    node = \case
-        NodeText t -> [t]
-        NodeCData t -> [t]
-        NodeElement c -> go c
-        _ -> []
+    -- the pieces of an element, then @rest@ (linear whatever the depth)
+    go x rest = foldr node rest (elementChildren x)
+    node n rest = case n of
+        NodeText t -> t : rest
+        NodeCData t -> t : rest
+        NodeElement c -> go c rest
+        _ -> rest
 
 {- | Character data directly inside the element. May share the input buffer
 like 'textContent'.

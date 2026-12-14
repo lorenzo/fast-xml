@@ -1,6 +1,9 @@
 -- | Input encoding detection (XML 1.0 Appendix F) and transcoding to UTF-8.
 module Text.XML.Fast.Internal.Encoding (
+    prepare,
     toUtf8,
+    Origin (..),
+    inputOffset,
 ) where
 
 import Control.Monad (guard)
@@ -15,32 +18,69 @@ import Data.Word (Word8)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (pokeByteOff)
 
-import Text.XML.Fast.Internal.Monad (mkError)
-import Text.XML.Fast.Types (XmlError (..))
+import Text.XML.Fast.Internal.Monad (Env, initialEnv, mkError)
+import Text.XML.Fast.Types (ParseOptions, XmlError (..))
+
+{- | What every front end does with its input first: transcode it to UTF-8,
+and make the initial environment (whose limits depend on the size of the
+input). Also returns what to apply to an error from parsing the UTF-8, so
+that its offset is one into the input as given.
+-}
+prepare :: ParseOptions -> B.ByteString -> Either XmlError (Env, B.ByteString, XmlError -> XmlError)
+prepare opts input = do
+    (bytes, origin) <- toUtf8 input
+    let fix e = e{errorOffset = inputOffset origin bytes (errorOffset e)}
+    pure (initialEnv opts (B.length input), bytes, fix)
+
+-- | How the UTF-8 that is parsed was made from the input.
+data Origin
+    = -- | the input itself, after a byte order mark of this many bytes
+      Utf8From Int
+    | -- | transcoded from UTF-16, after a byte order mark of this many bytes
+      Utf16From Int
+    | -- | transcoded from ISO-8859-1
+      Latin1From
+
+{- | The offset in the input of offset @off@ in the UTF-8 made from it. For
+transcoded input, this counts the characters before the offset.
+-}
+inputOffset :: Origin -> B.ByteString -> Int -> Int
+inputOffset origin utf8 off = case origin of
+    Utf8From k -> k + off
+    Latin1From -> chars
+    -- two bytes per character, four for one outside the BMP (a surrogate pair)
+    Utf16From k -> k + 2 * chars + 2 * astral
+  where
+    before = B.take off utf8
+    chars = B.length (B.filter (\w -> w .&. 0xC0 /= 0x80) before)
+    astral = B.length (B.filter (>= 0xF0) before)
 
 {- | Detect the encoding of the input and return it as validated UTF-8, with
-any byte order mark removed. On failure the error's offset is into the
+any byte order mark removed, and how it was made from the input. On failure the error's offset is into the
 original input, and its line and column count the characters decoded
 before it.
 -}
-toUtf8 :: B.ByteString -> Either XmlError B.ByteString
+toUtf8 :: B.ByteString -> Either XmlError (B.ByteString, Origin)
 toUtf8 bs
-    | B.isPrefixOf "\xEF\xBB\xBF" bs = declaredUtf8 =<< utf8 3 (BU.unsafeDrop 3 bs)
-    | B.isPrefixOf "\xFF\xFE" bs = consistent utf16LE =<< utf16 False 2 (BU.unsafeDrop 2 bs)
-    | B.isPrefixOf "\xFE\xFF" bs = consistent utf16BE =<< utf16 True 2 (BU.unsafeDrop 2 bs)
-    | B.isPrefixOf "\x00\x3C\x00\x3F" bs = consistent utf16BE =<< utf16 True 0 bs
-    | B.isPrefixOf "\x3C\x00\x3F\x00" bs = consistent utf16LE =<< utf16 False 0 bs
+    | B.isPrefixOf "\xEF\xBB\xBF" bs = from (Utf8From 3) $ declaredUtf8 =<< utf8 3 (BU.unsafeDrop 3 bs)
+    | B.isPrefixOf "\xFF\xFE" bs = from (Utf16From 2) $ consistent utf16LE =<< utf16 False 2 (BU.unsafeDrop 2 bs)
+    | B.isPrefixOf "\xFE\xFF" bs = from (Utf16From 2) $ consistent utf16BE =<< utf16 True 2 (BU.unsafeDrop 2 bs)
+    | B.isPrefixOf "\x00\x3C\x00\x3F" bs = from (Utf16From 0) $ consistent utf16BE =<< utf16 True 0 bs
+    | B.isPrefixOf "\x3C\x00\x3F\x00" bs = from (Utf16From 0) $ consistent utf16LE =<< utf16 False 0 bs
     | otherwise = case declaredEncoding bs of
-        Nothing -> utf8 0 bs
+        Nothing -> from (Utf8From 0) $ utf8 0 bs
         Just enc
-            | enc `elem` utf8Names -> utf8 0 bs
-            | enc `elem` asciiNames -> ascii bs
+            | enc `elem` utf8Names -> from (Utf8From 0) $ utf8 0 bs
+            | enc `elem` asciiNames -> from (Utf8From 0) $ ascii bs
             | enc `elem` ["iso-8859-1", "iso_8859-1", "latin1", "latin-1", "l1", "iso-ir-100", "cp819"] ->
-                if B.all (< 0x80) bs then Right bs else Right (TE.encodeUtf8 (TE.decodeLatin1 bs))
+                if B.all (< 0x80) bs
+                    then Right (bs, Utf8From 0)
+                    else Right (TE.encodeUtf8 (TE.decodeLatin1 bs), Latin1From)
             | enc `elem` utf16LE ->
                 atStart "document declares UTF-16 but has no byte order mark"
             | otherwise -> atStart ("unsupported encoding: " ++ BC.unpack enc)
   where
+    from origin = fmap (\b -> (b, origin))
     utf8Names = ["utf-8", "utf8"]
     asciiNames = ["us-ascii", "ascii"]
     utf16LE = ["utf-16", "utf-16le", "ucs-2"]
@@ -67,11 +107,9 @@ toUtf8 bs
         | otherwise =
             let (n, _) = TE.validateUtf8Chunk b
              in Left ((mkError b n "invalid UTF-8 byte sequence"){errorOffset = off + n})
-    -- a byte order mark repeated after the one already dropped is dropped too
-    utf16 be off b = stripBom <$> utf16ToUtf8 be off b
-    stripBom b
-        | B.isPrefixOf "\xEF\xBB\xBF" b = BU.unsafeDrop 3 b
-        | otherwise = b
+    -- a second byte order mark is a character (U+FEFF) and not allowed
+    -- before the document, as in UTF-8
+    utf16 be off b = utf16ToUtf8 be off b
 
 {- | Transcode UTF-16 (big-endian if the flag is set) to UTF-8 in one pass,
 into one buffer. On failure, the error's offset is that of the offending

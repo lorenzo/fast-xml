@@ -38,8 +38,8 @@ import Control.Monad.IO.Class (liftIO)
 import Data.ByteString qualified as B
 import FlatParse.Stateful (ParserIO, runParserIO)
 
-import Text.XML.Fast.Internal.Encoding (toUtf8)
-import Text.XML.Fast.Internal.Monad (Env, PErr, initialEnv, runTopIO)
+import Text.XML.Fast.Internal.Encoding (prepare)
+import Text.XML.Fast.Internal.Monad (Env, PErr, runTopIO)
 import Text.XML.Fast.Internal.SAX
 import Text.XML.Fast.Types
 
@@ -112,6 +112,6 @@ ioEvents :: Events (ParserIO Env PErr) s
 ioEvents = ignoring \p env n txt -> liftIO (runParserIO p env n txt)
 
 run :: ParseOptions -> Events (ParserIO Env PErr) s -> s -> B.ByteString -> IO (Either XmlError s)
-run opts ev s0 input = case toUtf8 input of
+run opts ev s0 input = case prepare opts input of
     Left err -> pure (Left err)
-    Right bytes -> runTopIO (document ev s0) (initialEnv opts) bytes
+    Right (env, bytes, fix) -> either (Left . fix) Right <$> runTopIO (document ev s0) env bytes

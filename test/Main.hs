@@ -24,6 +24,7 @@ import Text.XML.Fast.SAX qualified as SAX
 import Conformance (conformanceTests)
 import Fuzz (fuzzTests)
 import Patterns (patternTests)
+import Review (reviewTests)
 import Streaming (streamingTests)
 
 main :: IO ()
@@ -51,6 +52,7 @@ main = do
             , streamingTests
             , ownership
             , regressions
+            , reviewTests
             , roundTrip
             , conf
             , fuzz
@@ -220,8 +222,8 @@ entities =
         , testCase "billion laughs" $ billionLaughs `failsWith` "expansion limit"
         , testCase "expansion limit configurable" $ do
             let doc = "<!DOCTYPE a [<!ENTITY e '0123456789'>]><a>&e;&e;&e;</a>"
-            assertBool "should fail" (isLeft (parseWith defaultParseOptions{optEntityExpansionLimit = 25} doc))
-            assertBool "should pass" (not (isLeft (parseWith defaultParseOptions{optEntityExpansionLimit = 30} doc)))
+            assertBool "should fail" (isLeft (parseWith defaultParseOptions{optEntityExpansionLimit = 25, optEntityExpansionRatio = 0} doc))
+            assertBool "should pass" (not (isLeft (parseWith defaultParseOptions{optEntityExpansionLimit = 30, optEntityExpansionRatio = 0} doc)))
         , testCase "doctype processing can be disabled" $
             assertBool
                 "undeclared"
@@ -478,8 +480,8 @@ compact =
                 ]
             , testCase "expansion limit applies to unexpanded references" $ do
                 let doc = "<!DOCTYPE a [<!ENTITY t '0123456789'>]><a>&t;&t;&t;</a>"
-                assertBool "should fail" (isLeft (C.parseWith defaultParseOptions{optEntityExpansionLimit = 25} doc))
-                assertBool "should pass" (not (isLeft (C.parseWith defaultParseOptions{optEntityExpansionLimit = 30} doc)))
+                assertBool "should fail" (isLeft (C.parseWith defaultParseOptions{optEntityExpansionLimit = 25, optEntityExpansionRatio = 0} doc))
+                assertBool "should pass" (not (isLeft (C.parseWith defaultParseOptions{optEntityExpansionLimit = 30, optEntityExpansionRatio = 0} doc)))
             ]
         , testGroup
             "entity expansion"

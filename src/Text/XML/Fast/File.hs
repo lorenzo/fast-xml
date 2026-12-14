@@ -18,8 +18,8 @@ Two costs remain proportional to the file. The input is checked to be
 valid UTF-8 before parsing starts, which reads it once more (fast, but
 from disk again if it does not fit in memory). And a document in UTF-16
 or ISO-8859-1 is transcoded to UTF-8 in memory: huge files should be UTF-8
-or ASCII. Also, the entity expansion limit counts every expansion in the
-document ('Text.XML.Fast.Types.optEntityExpansionLimit'): raise it for a large file that uses
+or ASCII. The entity expansion limit grows with the size of the input
+('Text.XML.Fast.Types.optEntityExpansionRatio'), so a large file may use
 entities throughout.
 
 @

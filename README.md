@@ -56,9 +56,11 @@ main = do
   values** and whitespace collapsing for non-CDATA attribute types.
 * **Line-ending normalisation** (`\r\n` and `\r` → `\n`).
 * **Safe by default**: external entities are never fetched (no XXE), and
-  entity expansion is capped in total bytes and nesting depth (billion laughs
-  and quadratic blowup are rejected). Both limits are configurable through
-  `ParseOptions`.
+  entity expansion is capped in nesting depth and in total bytes, in
+  proportion to the size of the input (at least 10 MiB, plus five bytes per
+  byte of input), with attributes added from defaults counted too: billion
+  laughs and quadratic blowup are rejected. The limits are configurable
+  through `ParseOptions`.
 * **Encodings**: UTF-8 (with or without BOM), UTF-16 LE/BE (with BOM),
   US-ASCII and ISO-8859-1. A BOM that contradicts the declaration is an error.
 * **Namespaces** (`Text.XML.Fast.Namespace`): a separate resolution pass to
@@ -68,7 +70,8 @@ main = do
   (property-tested).
 * **Query helpers** (`Text.XML.Fast.Query`): `children`, `child`,
   `descendantsNamed`, `attr`, `textContent`, `stripWhitespace`, `toText`, ...
-* **Errors** with byte offset, line and column.
+* **Errors** with line, column and byte offset (into the input as given,
+  also after a byte order mark or transcoding).
 
 ### Compact DOM example
 
@@ -141,9 +144,9 @@ Things to know:
 * The whole input is checked to be valid UTF-8 before parsing starts, an
   extra fast pass over the file. A UTF-16 or ISO-8859-1 file is transcoded
   to UTF-8 in memory first, which needs memory the size of the file.
-* The entity expansion limit (`optEntityExpansionLimit`, 10 MiB by default)
-  counts every expansion in the document, so a large file that uses entities
-  throughout needs it raised with the `...With` functions.
+* The entity expansion limit grows with the input (five bytes of expansion
+  per byte, and at least 10 MiB), so a large file may use entities
+  throughout. Attributes added from `<!ATTLIST>` defaults count too.
 * The file must not be truncated while it is mapped (the program would stop
   with a bus error). Pipes are read into memory, and on Windows `mapFile` is
   `readFile`.
@@ -190,7 +193,8 @@ produce exactly the same document as the regular DOM): every standalone `valid`,
 `not-wf` test for XML 1.0 5th edition from the James Clark, Sun, OASIS/NIST,
 IBM, Fuji Xerox and Edinburgh suites, plus the Namespaces 1.0 tests (checked
 through `resolve`). Tests that need external entities, and XML 1.1 tests, are
-skipped. 86 further unit and QuickCheck tests cover the rest of the API.
+skipped. 236 further unit, regression and QuickCheck tests cover the rest of
+the API.
 
 ```bash
 ./scripts/fetch-xmlts.sh
@@ -276,7 +280,7 @@ a side buffer, without intermediate chunks.
 | `Text.XML.Fast.SAX` | `Handler`, `fold`, `foldWith`, `foldElements` |
 | `Text.XML.Fast.SAX.IO` | the same with callbacks in IO, and `forEachElement` |
 | `Text.XML.Fast.File` | `mapFile`: a file mapped into memory, for huge documents |
-| `Text.XML.Fast.Namespace` | `QName`, `resolve`, `resolveElement` |
+| `Text.XML.Fast.Namespace` | `QName`, `resolve`, `resolveWith`, `resolveElement` |
 
 ## License
 
