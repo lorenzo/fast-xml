@@ -281,13 +281,13 @@ attlistDecl st = do
                     "ENTITIES" -> pure False
                     "NMTOKENS" -> pure False
                     "NMTOKEN" -> pure False
-                    "NOTATION" -> requireSpace >> enumeration name >> pure False
-                    "(" -> skipBytes (-1) >> enumeration nmtoken >> pure False
+                    "NOTATION" -> requireSpace >> expect $(char '(') "'('" >> enumeration name >> pure False
+                    "(" -> enumeration nmtoken >> pure False
                     _ -> failAt "expected an attribute type"
                 |]
          )
+    -- after '(': items separated by '|', then ')'
     enumeration item = do
-        expect $(char '(') "'('"
         skipSpaces
         _ <- item
         let more = do

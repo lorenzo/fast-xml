@@ -336,10 +336,7 @@ content b entityBody base = go base
                     MEndTag
                         | cur /= base -> do
                             endName b cur
-                            parent <- liftST do
-                                arr <- readMutVar (bNodes b)
-                                readPrimArray arr (cur + 4) -- read before closeElement overwrites it
-                            liftST (closeElement b cur)
+                            parent <- liftST (closeAndGetParent b cur)
                             go parent
                         | entityBody -> failAt "end tag without matching start tag in entity replacement text"
                         | otherwise -> pure ()
@@ -777,6 +774,17 @@ closeElement b i = do
     writePrimArray arr (i + 4) used
     noText b
 {-# INLINE closeElement #-}
+
+-- | 'closeElement', returning the parent that slot 4 held until then.
+closeAndGetParent :: Builder s -> Int -> ST s Int
+closeAndGetParent b i = do
+    arr <- readMutVar (bNodes b)
+    parent <- readPrimArray arr (i + 4)
+    used <- readPrimArray (bState b) nodesUsedSlot
+    writePrimArray arr (i + 4) used
+    noText b
+    pure parent
+{-# INLINE closeAndGetParent #-}
 
 finish :: Builder s -> Prolog -> [Misc] -> Env -> ST s Document
 finish b pro epi env = do

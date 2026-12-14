@@ -1,3 +1,4 @@
+{-# LANGUAGE MultiWayIf #-}
 {-# LANGUAGE TemplateHaskell #-}
 
 {- | The lexical machinery shared by the three front ends (the DOM in
@@ -376,6 +377,7 @@ encodeChar c
     w :: Int -> Word8
     w = fromIntegral
 
+-- | The replacement text of a predefined entity, from its name.
 predefined :: B.ByteString -> Maybe B.ByteString
 predefined n = case B.length n of
     2
@@ -395,30 +397,32 @@ predefined n = case B.length n of
 attValue :: P B.ByteString
 attValue = do
     q <- peekByte
-    mask <- case q of
-        0x22 -> pure cAttrDQ
-        0x27 -> pure cAttrSQ
-        _ -> failAt "expected a quoted attribute value"
+    unless (q == 0x22 || q == 0x27) (failAt "expected a quoted attribute value")
     skipBytes 1
-    chunk <- byteStringOf (scanAttr mask)
+    let !quote = fromIntegral q
+    chunk <- byteStringOf (scanAttr quote)
     c <- peekByte
     if c == q
         then skipBytes 1 >> pure chunk
-        else attSlow q mask [chunk]
+        else attSlow q [chunk]
 {-# INLINE attValue #-}
 
+-- | Scan plain characters of an attribute value quoted with @quote@.
 scanAttr :: Word8 -> P ()
-scanAttr mask = do
-    skipAttr (if mask == cAttrDQ then 0x22 else 0x27)
+scanAttr quote = do
+    skipAttr quote
     c <- peekByte
-    when (c == 0xEF) (checkEF >> scanAttr mask)
+    when (c == 0xEF) (checkEF >> scanAttr quote)
 
 {- | Slow path of attribute value normalisation. @term@ is the closing quote,
 or -1 when normalising entity replacement text (terminated by end of input).
+In replacement text either quote is an ordinary character: the scanner
+stops at @"@ there, and the loop takes it as text.
 -}
-attSlow :: Int -> Word8 -> [B.ByteString] -> P B.ByteString
-attSlow term mask acc0 = go acc0
+attSlow :: Int -> [B.ByteString] -> P B.ByteString
+attSlow term acc0 = go acc0
   where
+    scanQuote = if term == 0x27 then 0x27 else 0x22
     go acc = do
         c <- peekByte
         if c == term
@@ -434,14 +438,10 @@ attSlow term mask acc0 = go acc0
                             if simple
                                 then countExpansion (B.length t) >> go (B.map wsToSpace t : acc)
                                 else do
-                                    v <- withEntityText n t (attSlow (-1) cAttrDQ [])
+                                    v <- withEntityText n t (attSlow (-1) [])
                                     go (v : acc)
                 0x0D -> do
-                    skipBytes 1
-                    inEnt <- envInEntity <$> ask
-                    unless inEnt do
-                        n <- peekByte
-                        when (n == 0x0A) (skipBytes 1)
+                    _ <- lineEnd -- CR, CRLF or (in replacement text) a kept CR: one space
                     go (" " : acc)
                 0x0A -> skipBytes 1 >> go (" " : acc)
                 0x09 -> skipBytes 1 >> go (" " : acc)
@@ -454,7 +454,7 @@ attSlow term mask acc0 = go acc0
                     | c < 0x20 -> illegalChar c
                     | otherwise -> more acc
     more acc = do
-        chunk <- byteStringOf (scanAttr mask)
+        chunk <- byteStringOf (scanAttr scanQuote)
         go (if B.null chunk then acc else chunk : acc)
     wsToSpace w = if w == 0x09 || w == 0x0A || w == 0x0D then 0x20 else w
 
@@ -468,25 +468,13 @@ startTagAttrs ename = do
     env <- ask
     pure $! if M.null (envAttLists env) then attrs else applyAttDefs env ename attrs
   where
-    go acc = do
-        c <- peekByte
-        if c == 0x3E || c == 0x2F
-            then finish acc
-            else
-                if isSpaceB c
-                    then do
-                        skipSpaces
-                        c' <- peekByte
-                        if c' == 0x3E || c' == 0x2F
-                            then finish acc
-                            else do
-                                n <- name
-                                v <- attributeValueAfterName
-                                go (Attribute n v : acc)
-                    else
-                        if c < 0
-                            then failAt "unexpected end of input in start tag"
-                            else failAt "expected whitespace, '>' or '/>' in start tag"
+    go acc =
+        moreAttributes >>= \case
+            False -> finish acc
+            True -> do
+                n <- name
+                v <- attributeValueAfterName
+                go (Attribute n v : acc)
     finish acc = case acc of
         [] -> pure []
         [a] -> pure [a]
@@ -508,27 +496,32 @@ startTagWith ::
     FP.ParserT st Env PErr ()
 startTagWith onAttr check = go
   where
-    go = do
-        c <- peekByte
-        if c == 0x3E || c == 0x2F
-            then check
-            else
-                if isSpaceB c
-                    then do
-                        skipSpaces
-                        c' <- peekByte
-                        if c' == 0x3E || c' == 0x2F
-                            then check
-                            else do
-                                n <- name
-                                v <- attributeValueAfterName
-                                onAttr n v
-                                go
-                    else
-                        if c < 0
-                            then failAt "unexpected end of input in start tag"
-                            else failAt "expected whitespace, '>' or '/>' in start tag"
+    go =
+        moreAttributes >>= \case
+            False -> check
+            True -> do
+                n <- name
+                v <- attributeValueAfterName
+                onAttr n v
+                go
 {-# INLINE startTagWith #-}
+
+{- | In a start tag, after the name or an attribute: 'True' if another
+attribute follows (the whitespace before it consumed), 'False' at the
+@>@ or @/>@ that ends the tag (not consumed).
+-}
+moreAttributes :: P Bool
+moreAttributes = do
+    c <- peekByte
+    if
+        | c == 0x3E || c == 0x2F -> pure False
+        | isSpaceB c -> do
+            skipSpaces
+            c' <- peekByte
+            pure (c' /= 0x3E && c' /= 0x2F)
+        | c < 0 -> failAt "unexpected end of input in start tag"
+        | otherwise -> failAt "expected whitespace, '>' or '/>' in start tag"
+{-# INLINE moreAttributes #-}
 
 -- | After an attribute name: @=@, with optional spaces around it, and the value.
 attributeValueAfterName :: P B.ByteString

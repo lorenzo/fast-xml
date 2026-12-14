@@ -24,7 +24,7 @@ import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import Foreign.Storable (pokeByteOff)
 
-import Text.XML.Fast.Internal.Lexer (encodeChar)
+import Text.XML.Fast.Internal.Lexer (encodeChar, predefined)
 
 {- | Decode deferred text: references and line ends, as the parser would
 have. @ents@ holds the replacement text of the declared plain-text
@@ -148,19 +148,8 @@ decodePieces ents = B.concat . go
              in if B.null pre then more else pre : more
     refText ref = case B.uncons ref of
         Just (0x23, num) -> encodeChar (charCode num)
-        Just (c, _) | w <- predefinedByte c (B.length ref) ref, w /= 0 -> B.singleton w
+        Just _ | Just t <- predefined ref -> t
         _ -> M.findWithDefault B.empty ref ents
-
--- | The byte a predefined entity name stands for, or 0.
-predefinedByte :: Word8 -> Int -> B.ByteString -> Word8
-predefinedByte c n ref = case c of
-    0x61
-        | n == 3 && ref == "amp" -> 0x26
-        | n == 4 && ref == "apos" -> 0x27
-    0x6C | n == 2 && ref == "lt" -> 0x3C
-    0x67 | n == 2 && ref == "gt" -> 0x3E
-    0x71 | n == 4 && ref == "quot" -> 0x22
-    _ -> 0
 
 -- | The value of the digits of a character reference (after @&#@).
 charCode :: B.ByteString -> Int
