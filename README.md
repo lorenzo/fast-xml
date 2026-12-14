@@ -319,12 +319,12 @@ visiting every element and attribute.
 
 | input | fast-xml DOM | fast-xml compact | fast-xml SAX | xeno DOM | hexml | xml-conduit |
 |---|---|---|---|---|---|---|
-| small, 4 KB | **6.00 µs** | 6.09 µs | 4.99 µs | 8.70 µs | 7.07 µs | 145 µs |
-| records, 8.7 MB | 19.8 ms | **10.9 ms** | 9.38 ms | 18.8 ms | 13.0 ms | 446 ms |
-| prose, 5 MB (entities, CDATA) | 13.1 ms | **5.88 ms** | 6.49 ms | 6.86 ms | 6.19 ms | 414 ms |
-| deep, 5000 levels | 501 µs | **398 µs** | 374 µs | 604 µs | 549 µs | 15.2 ms |
+| small, 4 KB | 6.00&nbsp;µs | 6.09&nbsp;µs | **4.99&nbsp;µs** | 8.70&nbsp;µs | 7.07&nbsp;µs | 145&nbsp;µs |
+| records, 8.7 MB | 19.8&nbsp;ms | 10.9&nbsp;ms | **9.38&nbsp;ms** | 18.8&nbsp;ms | 13.0&nbsp;ms | 446&nbsp;ms |
+| prose, 5 MB (entities, CDATA) | 13.1&nbsp;ms | **5.88&nbsp;ms** | 6.49&nbsp;ms | 6.86&nbsp;ms | 6.19&nbsp;ms | 414&nbsp;ms |
+| deep, 5000 levels | 501&nbsp;µs | 398&nbsp;µs | **374&nbsp;µs** | 604&nbsp;µs | 549&nbsp;µs | 15.2&nbsp;ms |
 
-Bold marks the fastest tree. Parsing alone, the compact DOM against xeno's DOM is 5.01 vs
+Bold marks the fastest in each row. Of the trees, the compact DOM is fastest on every input but the small one, where both fast-xml DOMs are level. Parsing alone, the compact DOM against xeno's DOM is 5.01 vs
 6.87 µs, 8.56 vs 14.9 ms, 5.78 vs 5.36 ms and 247 vs 433 µs. `xml` took over 120 s on prose.
 
 **Not equal work.** xeno and hexml skip entity and character references, attribute and
