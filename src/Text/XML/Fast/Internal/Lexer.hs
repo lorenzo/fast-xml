@@ -27,7 +27,6 @@ module Text.XML.Fast.Internal.Lexer (
 
     -- * Lexical
     name,
-    scanCharData,
     charData,
     countExpansion,
     checkEF,
@@ -35,7 +34,6 @@ module Text.XML.Fast.Internal.Lexer (
     peekByte,
     peekByteAt,
     skipBytes,
-    isSpaceB,
     lineEnd,
 
     -- * Markup
@@ -532,9 +530,10 @@ attributeValueAfterName = do
     attValue
 {-# INLINE attributeValueAfterName #-}
 
-{- | At a CR in character data, comments, CDATA sections or processing
-instructions: consume the line end and return the character it stands
-for. Outside replacement text, CR and CRLF become LF (§2.11); in
+{- | At a CR in character data, comments, CDATA sections, processing
+instructions, entity values or attribute values: consume the line end
+and return the character it stands for (attribute values then normalise
+it to a space). Outside replacement text, CR and CRLF become LF (§2.11); in
 replacement text (see 'envInEntity') a CR came from a character reference
 and stays.
 -}

@@ -204,7 +204,7 @@ parse = parseWith defaultParseOptions
 
 parseWith :: ParseOptions -> B.ByteString -> Either XmlError Document
 parseWith opts input = case toUtf8 input of
-    Left (off, msg) -> Left (XmlError off 1 (off + 1) msg)
+    Left err -> Left err
     Right bs -> runST do
         b <- newBuilder bs
         r <- runParserST (document b) (initialEnv opts) 0 bs

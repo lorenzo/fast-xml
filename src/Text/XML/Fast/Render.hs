@@ -1,9 +1,14 @@
 {- | Serialising documents back to UTF-8 XML.
 
 Rendering is the inverse of parsing: @parse . render == Right@ for any
-document produced by the parser, except that DTD-defaulted attributes are
-rendered explicitly and an @encoding@ in the XML declaration becomes
-@UTF-8@, since the output always is.
+document produced by the parser, with these exceptions:
+
+* DTD-defaulted attributes are rendered explicitly.
+* An @encoding@ in the XML declaration becomes @UTF-8@, since the output
+  always is.
+* A CR in a comment, CDATA section or processing instruction reads back
+  as LF. The parser only produces one from a character reference in entity
+  replacement text, and these constructs have no escapes to write it with.
 -}
 module Text.XML.Fast.Render (
     render,

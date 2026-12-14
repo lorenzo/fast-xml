@@ -380,9 +380,7 @@ sax =
             fmap (const ()) (SAX.fold SAX.defaultHandler () "<a><b></a>") @?= fmap (const ()) (parse "<a><b></a>")
         ]
 
-{- | The compact DOM must agree with the regular DOM.
-| Both DOMs accept the document and build the same tree.
--}
+-- | Both DOMs accept the document and build the same tree.
 sameAsDom :: B.ByteString -> Assertion
 sameAsDom bs = case (parse bs, C.parse bs) of
     (Right d, Right c) -> C.toDocument c @?= d
@@ -460,7 +458,6 @@ compact =
                 , "<a>]]&gt;</a>"
                 , "<a>x]]>y</a>"
                 , "<a>&#x10FFFF;&#9;&#1234;&#x41;x\r\n\r\r&lt;&#65536;&#xFFFD;&#xa9;&#xA9;</a>"
-                , "<a>&#X41;</a>" -- rejected: the x must be lower case
                 , "<a>\r</a>"
                 , "<a>a\rb\r\nc&amp;\r</a>"
                 , "<a>&#38;#38;</a>"
@@ -493,8 +490,12 @@ compact =
                 , "<!DOCTYPE a [<!ENTITY e '</a>'>]><a>&e;</a>"
                 , "<!DOCTYPE a [<!ENTITY e '<b><c></c>'>]><a>&e;</b></a>"
                 , "<!DOCTYPE a [<!ENTITY f '<c>&#38;amp;</c>'><!ENTITY e '<b>&f;&f;</b>'>]><a>&e;</a>"
-                , "<!DOCTYPE a [<!ENTITY f '<c>&#38;</c>'><!ENTITY e '<b>&f;&f;</b>'>]><a>&e;</a>" -- rejected: a bare '&'
                 ]
+            , testCase "rejected the same way" $ do
+                -- the x of a hexadecimal reference must be lower case
+                sameErrorAsDom "<a>&#X41;</a>"
+                -- a bare '&' in the replacement text of a nested entity
+                sameErrorAsDom "<!DOCTYPE a [<!ENTITY f '<c>&#38;</c>'><!ENTITY e '<b>&f;&f;</b>'>]><a>&e;</a>"
             ]
         , testGroup
             "attributes"
@@ -707,7 +708,7 @@ regressions =
     testGroup
         "regressions"
         [ testCase "a parameter entity that refers to itself is rejected, not a crash" $ do
-            "<!DOCTYPE a [<!ENTITY % p '&#37;p;'> %p;]><a/>" `failsWith` "recursive reference to entity 'p'"
+            "<!DOCTYPE a [<!ENTITY % p '&#37;p;'> %p;]><a/>" `failsWith` "recursive reference to entity '%p'"
             "<!DOCTYPE a [<!ENTITY % p '&#37;q;'><!ENTITY % q '&#37;p;'> %p;]><a/>" `failsWith` "recursive reference"
         , testCase "nested parameter entities still work" $
             kids "<!DOCTYPE a [<!ENTITY % q \"<!ENTITY e 'E'>\"><!ENTITY % p '&#37;q;'> %p;]><a>&e;</a>" @?= [NodeText "E"]
@@ -767,4 +768,74 @@ regressions =
             events "<!DOCTYPE a [<!ENTITY e ''>]><a>&e;</a>" @?= Right []
             events "<!DOCTYPE a [<!ENTITY e ''>]><a>x&e;y</a>" @?= Right ["xy"]
             events "<!DOCTYPE a SYSTEM 'x.dtd'><a>&u;</a>" @?= Right []
+        , testCase "']]>' from an entity is rejected like ']]>' in the document" $ do
+            let doc = "<!DOCTYPE a [<!ENTITY e 'x]]>y'>]><a>&e;</a>"
+            doc `failsWith` "']]>' is not allowed"
+            sameErrorAsDom doc
+            assertBool "SAX" (isLeft (SAX.fold SAX.defaultHandler () doc))
+            -- an attribute value may contain it
+            fmap (elementAttrs . docRoot) (parse "<!DOCTYPE a [<!ENTITY e 'x]]>y'>]><a v='&e;'/>")
+                @?= Right [Attribute "v" "x]]>y"]
+        , testCase "a general and a parameter entity may share a name" $ do
+            let doc = "<!DOCTYPE a [<!ENTITY x '&amp;'><!ENTITY % x \"<!ATTLIST a v CDATA '&x;'>\"> %x;]><a/>"
+            fmap (elementAttrs . docRoot) (parse doc) @?= Right [Attribute "v" "&"]
+            sameAsDom doc
+        , testCase "a CR from a reference in an entity value declared by a parameter entity stays" $ do
+            let doc = "<!DOCTYPE a [<!ENTITY % p \"<!ENTITY e 'x&#13;y'>\"> %p;]><a>&e;</a>"
+            kids doc @?= [NodeText "x\ry"]
+            sameAsDom doc
+        , testCase "a document declared US-ASCII must be ASCII" $ do
+            "<?xml version='1.0' encoding='US-ASCII'?><a>\195\169</a>" `failsWith` "non-ASCII"
+            "\xEF\xBB\xBF<?xml version='1.0' encoding='ascii'?><a>\195\169</a>" `failsWith` "non-ASCII"
+            kids "<?xml version='1.0' encoding='US-ASCII'?><a>x</a>" @?= [NodeText "x"]
+        , testCase "the byte order of UTF-16 must agree with the declared encoding" $ do
+            let le = B.concatMap (\w -> B.pack [w, 0])
+                be = B.concatMap (\w -> B.pack [0, w])
+                decl enc = "<?xml version='1.0' encoding='" <> enc <> "'?><a/>"
+            ("\xFF\xFE" <> le (decl "UTF-16BE")) `failsWith` "contradicts"
+            ("\xFE\xFF" <> be (decl "UTF-16LE")) `failsWith` "contradicts"
+            le (decl "UTF-8") `failsWith` "contradicts"
+            be (decl "UTF-16LE") `failsWith` "contradicts"
+            mapM_
+                (\d -> assertBool (show d) (not (isLeft (parse d))))
+                [ "\xFF\xFE" <> le (decl "UTF-16")
+                , "\xFF\xFE" <> le (decl "UTF-16LE")
+                , "\xFE\xFF" <> be (decl "UTF-16BE")
+                , le (decl "UTF-16LE")
+                , be (decl "UTF-16")
+                ]
+        , testCase "encoding errors report their line and column" $ do
+            let position doc = either (\e -> Just (errorOffset e, errorLine e, errorColumn e)) (const Nothing) (parse doc)
+            position "<a>\n\xFF</a>" @?= Just (4, 2, 1)
+            position "\xEF\xBB\xBF<a>\nx\xFF</a>" @?= Just (8, 2, 2)
+            -- UTF-16LE "<a>\nx" then an unpaired surrogate
+            position ("\xFF\xFE" <> B.concatMap (\w -> B.pack [w, 0]) "<a>\nx" <> "\x00\xDC") @?= Just (12, 2, 2)
+            assertEqual "compact" (position "<a>\n\xFF</a>") (either (\e -> Just (errorOffset e, errorLine e, errorColumn e)) (const Nothing) (C.parse "<a>\n\xFF</a>"))
+        , testCase "notation names used in NDATA and NOTATION types have no colon" $ do
+            let resolves doc = either (const False) (not . isLeft . resolve) (parse doc)
+            assertBool "NDATA" (not (resolves "<!DOCTYPE a [<!ENTITY i SYSTEM 'i.bin' NDATA p:f>]><a/>"))
+            assertBool "NOTATION type" (not (resolves "<!DOCTYPE a [<!ATTLIST a n NOTATION (f|p:g) #IMPLIED>]><a/>"))
+            assertBool "no colon is fine" (resolves "<!DOCTYPE a [<!NOTATION f SYSTEM 'f'><!ENTITY i SYSTEM 'i.bin' NDATA f><!ATTLIST a n NOTATION (f) #IMPLIED>]><a/>")
+        , testCase "a CR in a comment from a reference reads back as LF after rendering" $ do
+            -- documented in Text.XML.Fast.Render: comments have no escapes
+            let Right d = parse "<!DOCTYPE a [<!ENTITY e '<!--x&#13;y-->'>]><a>&e;</a>"
+            fmap (elementChildren . docRoot) (parse (render d)) @?= Right [NodeComment "x\ny"]
+        , testCase "the three ways of decoding predefined entities agree" $ do
+            -- matched byte by byte in the lexer and in the compact DOM's fast
+            -- decoder, and by name in its fallback decoder
+            let predefinedRefs = "&amp;&lt;&gt;&quot;&apos;"
+                saxText doc = B.concat <$> SAX.fold SAX.defaultHandler{SAX.onText = \c t -> c ++ [t]} [] doc
+                check doc expected = do
+                    fmap (textContent . docRoot) (parse doc) @?= Right expected
+                    fmap (C.textContent . C.root) (C.parse doc) @?= Right expected
+                    saxText doc @?= Right expected
+            -- no declarations: the fast decoder
+            check ("<a>x" <> predefinedRefs <> "y</a>") "x&<>\"'y"
+            -- names close to the predefined ones: the fallback decoder
+            check
+                ( "<!DOCTYPE a [<!ENTITY ampx 'A'><!ENTITY quo 'Q'><!ENTITY apo 'P'><!ENTITY gtx 'G'><!ENTITY l 'L'>]><a>x"
+                    <> predefinedRefs
+                    <> "&ampx;&quo;&apo;&gtx;&l;y</a>"
+                )
+                "x&<>\"'AQPGLy"
         ]

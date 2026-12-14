@@ -15,40 +15,58 @@ import Data.Word (Word8)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (pokeByteOff)
 
+import Text.XML.Fast.Internal.Monad (mkError)
+import Text.XML.Fast.Types (XmlError (..))
+
 {- | Detect the encoding of the input and return it as validated UTF-8, with
-any byte order mark removed. On failure returns a byte offset (into the
-original input) and a message.
+any byte order mark removed. On failure the error's offset is into the
+original input, and its line and column count the characters decoded
+before it.
 -}
-toUtf8 :: B.ByteString -> Either (Int, String) B.ByteString
+toUtf8 :: B.ByteString -> Either XmlError B.ByteString
 toUtf8 bs
-    | B.isPrefixOf "\xEF\xBB\xBF" bs = consistent utf8Names =<< utf8 3 (BU.unsafeDrop 3 bs)
-    | B.isPrefixOf "\xFF\xFE" bs = consistent utf16Names =<< utf16 False 2 (BU.unsafeDrop 2 bs)
-    | B.isPrefixOf "\xFE\xFF" bs = consistent utf16Names =<< utf16 True 2 (BU.unsafeDrop 2 bs)
-    | B.isPrefixOf "\x00\x3C\x00\x3F" bs = utf16 True 0 bs
-    | B.isPrefixOf "\x3C\x00\x3F\x00" bs = utf16 False 0 bs
+    | B.isPrefixOf "\xEF\xBB\xBF" bs = declaredUtf8 =<< utf8 3 (BU.unsafeDrop 3 bs)
+    | B.isPrefixOf "\xFF\xFE" bs = consistent utf16LE =<< utf16 False 2 (BU.unsafeDrop 2 bs)
+    | B.isPrefixOf "\xFE\xFF" bs = consistent utf16BE =<< utf16 True 2 (BU.unsafeDrop 2 bs)
+    | B.isPrefixOf "\x00\x3C\x00\x3F" bs = consistent utf16BE =<< utf16 True 0 bs
+    | B.isPrefixOf "\x3C\x00\x3F\x00" bs = consistent utf16LE =<< utf16 False 0 bs
     | otherwise = case declaredEncoding bs of
         Nothing -> utf8 0 bs
         Just enc
             | enc `elem` utf8Names -> utf8 0 bs
+            | enc `elem` asciiNames -> ascii bs
             | enc `elem` ["iso-8859-1", "iso_8859-1", "latin1", "latin-1", "l1", "iso-ir-100", "cp819"] ->
                 if B.all (< 0x80) bs then Right bs else Right (TE.encodeUtf8 (TE.decodeLatin1 bs))
-            | enc `elem` utf16Names ->
-                Left (0, "document declares UTF-16 but has no byte order mark")
-            | otherwise -> Left (0, "unsupported encoding: " ++ BC.unpack enc)
+            | enc `elem` utf16LE ->
+                atStart "document declares UTF-16 but has no byte order mark"
+            | otherwise -> atStart ("unsupported encoding: " ++ BC.unpack enc)
   where
-    utf8Names = ["utf-8", "utf8", "us-ascii", "ascii"]
-    utf16Names = ["utf-16", "utf-16le", "utf-16be", "ucs-2"]
-    -- a byte order mark must agree with the declared encoding (§4.3.3)
+    utf8Names = ["utf-8", "utf8"]
+    asciiNames = ["us-ascii", "ascii"]
+    utf16LE = ["utf-16", "utf-16le", "ucs-2"]
+    utf16BE = ["utf-16", "utf-16be", "ucs-2"]
+    atStart msg = Left (mkError bs 0 msg)
+    -- the encoding found from the first bytes must agree with the declared
+    -- one (§4.3.3, Appendix F)
     consistent names b = case declaredEncoding b of
         Just enc
             | enc `notElem` names ->
-                Left (0, "byte order mark contradicts declared encoding " ++ BC.unpack enc)
+                atStart ("byte order or encoding contradicts declared encoding " ++ BC.unpack enc)
         _ -> Right b
+    -- after a UTF-8 byte order mark: UTF-8, or ASCII (a subset of it)
+    declaredUtf8 b = case declaredEncoding b of
+        Just enc
+            | enc `elem` asciiNames -> ascii b
+            | enc `notElem` utf8Names -> atStart ("byte order mark contradicts declared encoding " ++ BC.unpack enc)
+        _ -> Right b
+    ascii b = case B.findIndex (>= 0x80) b of
+        Nothing -> Right b
+        Just i -> Left ((mkError b i "non-ASCII byte in a document declared US-ASCII"){errorOffset = B.length bs - B.length b + i})
     utf8 off b
         | B.isValidUtf8 b = Right b
         | otherwise =
             let (n, _) = TE.validateUtf8Chunk b
-             in Left (off + n, "invalid UTF-8 byte sequence")
+             in Left ((mkError b n "invalid UTF-8 byte sequence"){errorOffset = off + n})
     -- a byte order mark repeated after the one already dropped is dropped too
     utf16 be off b = stripBom <$> utf16ToUtf8 be off b
     stripBom b
@@ -56,19 +74,23 @@ toUtf8 bs
         | otherwise = b
 
 {- | Transcode UTF-16 (big-endian if the flag is set) to UTF-8 in one pass,
-into one buffer. On failure, returns the offset of the offending bytes, plus
-@base@ (where the UTF-16 data starts in the original input), and a message.
+into one buffer. On failure, the error's offset is that of the offending
+bytes plus @base@ (where the UTF-16 data starts in the original input),
+and its line and column are found from the text decoded before them.
 Rejects an odd number of bytes and unpaired surrogates.
 -}
-utf16ToUtf8 :: Bool -> Int -> B.ByteString -> Either (Int, String) B.ByteString
+utf16ToUtf8 :: Bool -> Int -> B.ByteString -> Either XmlError B.ByteString
 utf16ToUtf8 be base src
-    | odd n = Left (base + n - 1, "invalid UTF-16 input: odd number of bytes")
+    | odd n = do
+        before <- utf16ToUtf8 be base (B.take (n - 1) src)
+        Left (errorAfter before (n - 1) "invalid UTF-16 input: odd number of bytes")
     | otherwise = case BI.unsafeCreateUptoN' (n + n `div` 2) fill of
         -- each 2-byte unit becomes at most 3 bytes, a 4-byte pair 4 bytes
         (out, Nothing) -> Right out
-        (_, Just bad) -> Left (base + bad, "invalid UTF-16 input: unpaired surrogate")
+        (before, Just bad) -> Left (errorAfter before bad "invalid UTF-16 input: unpaired surrogate")
   where
     n = B.length src
+    errorAfter before i msg = (mkError before (B.length before) msg){errorOffset = base + i}
     -- the unit at byte i; i + 1 < n because n is even and i < n
     unit i =
         let hi = fromIntegral (BU.unsafeIndex src (if be then i else i + 1)) :: Int

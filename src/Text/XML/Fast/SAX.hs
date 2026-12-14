@@ -61,9 +61,7 @@ fold :: Handler s -> s -> B.ByteString -> Either XmlError s
 fold = foldWith defaultParseOptions
 
 foldWith :: ParseOptions -> Handler s -> s -> B.ByteString -> Either XmlError s
-foldWith opts h s0 input = case toUtf8 input of
-    Left (off, msg) -> Left (XmlError off 1 (off + 1) msg)
-    Right bs -> runTop (document h s0) (initialEnv opts) bs
+foldWith opts h s0 input = toUtf8 input >>= runTop (document h s0) (initialEnv opts)
 {-# INLINE foldWith #-}
 
 document :: Handler s -> s -> P s

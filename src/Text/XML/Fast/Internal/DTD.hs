@@ -9,7 +9,6 @@ module Text.XML.Fast.Internal.DTD (
     subsetNames,
 ) where
 
-import Control.Monad (when)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.Map.Strict qualified as M
@@ -62,6 +61,9 @@ data DtdState = DtdState
     -}
     , dtdSawPERef :: Bool
     , dtdNotations :: [B.ByteString]
+    {- ^ notation names, declared or used (@NDATA@, @NOTATION@ attribute
+    types), for the namespace checks
+    -}
     , dtdTargets :: [B.ByteString]
     -- ^ targets of the processing instructions in the subset
     }
@@ -81,7 +83,9 @@ intSubset st = do
             st <- pure st{dtdSawPERef = True}
             case M.lookup n (envParams (dtdEnv st)) of
                 Just (InternalEntity t _) | dtdProcess st -> do
-                    st' <- withDeclarations st (withEntityText n t (intSubset st))
+                    -- '%' keeps parameter and general entities apart in the
+                    -- recursion check: their names are separate
+                    st' <- withDeclarations st (withEntityText ("%" <> n) t (intSubset st))
                     intSubset st'
                 Just _ -> intSubset st{dtdProcess = False}
                 Nothing -> intSubset st{dtdProcess = False}
@@ -145,6 +149,13 @@ externalID allowPublicOnly =
             || (c >= '0' && c <= '9')
             || c `elem` ("-'()+,./:=?;!*#@$_%" :: String)
 
+{- | Whether replacement text can be inserted as character data without
+parsing it: no markup, no references, and no @]]>@ (which character data
+may not contain).
+-}
+isPlainText :: B.ByteString -> Bool
+isPlainText v = B.notElem 0x3C v && B.notElem 0x26 v && not ("]]>" `B.isInfixOf` v)
+
 -- | After @<!ENTITY@.
 entityDecl :: DtdState -> P DtdState
 entityDecl st = do
@@ -153,28 +164,29 @@ entityDecl st = do
     n <- name
     requireSpace
     q <- peekByte
-    ent <-
+    (ent, notation) <-
         if q == 0x22 || q == 0x27
             then do
                 v <- entityValue
-                pure (InternalEntity v (B.notElem 0x3C v && B.notElem 0x26 v))
+                pure (InternalEntity v (isPlainText v), Nothing)
             else do
                 _ <- externalID False
                 ndata <-
                     if isPE
-                        then pure False
+                        then pure Nothing
                         else
-                            (do space1; $(string "NDATA"); requireSpace; _ <- name; pure True) <|> pure False
-                pure (if ndata then UnparsedEntity else ExternalEntity)
+                            (do space1; $(string "NDATA"); requireSpace; Just <$> name) <|> pure Nothing
+                pure (maybe ExternalEntity (const UnparsedEntity) ndata, ndata)
     endDecl
+    let withNotation = st{dtdNotations = maybe id (:) notation (dtdNotations st)}
     if not (dtdProcess st)
-        then pure st
+        then pure withNotation
         else do
             let env = dtdEnv st
                 -- the first declaration of an entity is binding
                 ins = M.insertWith (\_ old -> old) n ent
             pure
-                st
+                withNotation
                     { dtdEnv =
                         if isPE
                             then env{envParams = ins (envParams env)}
@@ -214,10 +226,8 @@ entityValue = do
                         go q (raw : acc')
             0x25 -> failAt "parameter entity references are not allowed within markup declarations in the internal subset"
             0x0D -> do
-                skipBytes 1
-                n <- peekByte
-                when (n == 0x0A) (skipBytes 1)
-                go q ("\n" : acc')
+                lf <- lineEnd
+                go q (encodeChar lf : acc')
             -1 -> failAt "unterminated entity value"
             _ -> illegalChar c
     scan q = do
@@ -237,64 +247,72 @@ attlistDecl :: DtdState -> P DtdState
 attlistDecl st = do
     requireSpace
     ename <- name
-    defs <- go []
+    (defs, notations) <- go [] []
+    let withNotations = st{dtdNotations = notations ++ dtdNotations st}
     if not (dtdProcess st)
-        then pure st
+        then pure withNotations
         else do
             let env = dtdEnv st
                 existing = M.findWithDefault [] ename (envAttLists env)
                 -- the first declaration of an attribute is binding
                 new = [d | d <- defs, adName d `notElem` map adName existing]
                 merged = existing ++ dedupe new
-            pure st{dtdEnv = env{envAttLists = M.insert ename merged (envAttLists env)}}
+            pure withNotations{dtdEnv = env{envAttLists = M.insert ename merged (envAttLists env)}}
   where
     dedupe [] = []
     dedupe (d : ds) = d : dedupe (filter ((/= adName d) . adName) ds)
     -- after the element name or a definition: '>', or whitespace and then
     -- '>' or another definition
-    go acc = do
+    -- also collects the notation names of NOTATION types
+    go acc notations = do
+        let done = skipBytes 1 >> pure (reverse acc, notations)
         c <- peekByte
         if c == 0x3E
-            then skipBytes 1 >> pure (reverse acc)
+            then done
             else do
                 requireSpace
                 c' <- peekByte
                 if c' == 0x3E
-                    then skipBytes 1 >> pure (reverse acc)
+                    then done
                     else do
                         n <- name
                         requireSpace
-                        cdata <- attType
+                        (cdata, used) <- attType
                         requireSpace
                         dflt <- defaultDecl
                         let dflt' = if cdata then dflt else collapseSpaces <$> dflt
-                        go (AttDef n cdata dflt' : acc)
+                        go (AttDef n cdata dflt' : acc) (used ++ notations)
+    -- whether the type is CDATA, and the notations a NOTATION type names
     attType =
         $( switch
             [|
                 case _ of
-                    "CDATA" -> pure True
-                    "IDREFS" -> pure False
-                    "IDREF" -> pure False
-                    "ID" -> pure False
-                    "ENTITY" -> pure False
-                    "ENTITIES" -> pure False
-                    "NMTOKENS" -> pure False
-                    "NMTOKEN" -> pure False
-                    "NOTATION" -> requireSpace >> expect $(char '(') "'('" >> enumeration name >> pure False
-                    "(" -> enumeration nmtoken >> pure False
+                    "CDATA" -> pure (True, [])
+                    "IDREFS" -> pure (False, [])
+                    "IDREF" -> pure (False, [])
+                    "ID" -> pure (False, [])
+                    "ENTITY" -> pure (False, [])
+                    "ENTITIES" -> pure (False, [])
+                    "NMTOKENS" -> pure (False, [])
+                    "NMTOKEN" -> pure (False, [])
+                    "NOTATION" -> do
+                        requireSpace
+                        expect $(char '(') "'('"
+                        ns <- enumeration name
+                        pure (False, ns)
+                    "(" -> enumeration nmtoken >> pure (False, [])
                     _ -> failAt "expected an attribute type"
                 |]
          )
     -- after '(': items separated by '|', then ')'
     enumeration item = do
         skipSpaces
-        _ <- item
-        let more = do
+        first <- item
+        let more acc = do
                 skipSpaces
-                ($(char '|') >> skipSpaces >> item >> more)
-                    <|> expect $(char ')') "')' or '|' in enumeration"
-        more
+                ($(char '|') >> skipSpaces >> item >>= \i -> more (i : acc))
+                    <|> (expect $(char ')') "')' or '|' in enumeration" >> pure (reverse acc))
+        more [first]
     defaultDecl =
         ($(string "#REQUIRED") >> pure Nothing)
             <|> ($(string "#IMPLIED") >> pure Nothing)

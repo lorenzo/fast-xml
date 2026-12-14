@@ -6,7 +6,6 @@ element.
 -}
 module Text.XML.Fast.Internal.Prolog (
     prolog,
-    miscs,
     rootOpener,
     documentEnd,
 ) where

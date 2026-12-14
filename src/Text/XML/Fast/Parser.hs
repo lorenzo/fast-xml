@@ -22,9 +22,7 @@ parse :: B.ByteString -> Either XmlError Document
 parse = parseWith defaultParseOptions
 
 parseWith :: ParseOptions -> B.ByteString -> Either XmlError Document
-parseWith opts input = case toUtf8 input of
-    Left (off, msg) -> Left (XmlError off 1 (off + 1) msg)
-    Right bs -> runTop document (initialEnv opts) bs
+parseWith opts input = toUtf8 input >>= runTop document (initialEnv opts)
 
 {- | Parse just the root element of a document, skipping prolog and epilog
 details. Convenience wrapper around 'parse'.

@@ -97,11 +97,12 @@ parseAtGuard guard label bs = do
     (Left e, Left e') -> when (e /= e') (failure ("SAX error differs: " ++ show e' ++ " vs " ++ show e))
     (Right _, Left e) -> failure ("SAX rejected what the DOM accepted: " ++ show e)
     (Left _, Right _) -> failure "SAX accepted what the DOM rejected"
-    _ -> pure ()
+    (Right d, Right n) ->
+      when (n /= B.length (textContent (docRoot d))) (failure "SAX text differs from the DOM's")
   where
     failure msg = assertFailure (label ++ ": " ++ msg)
 
--- | Run every accessor of a compact document, which decodes deferred text.
+-- | Run the compact document's accessors that decode deferred text.
 forceCompact :: Either XmlError C.Document -> IO ()
 forceCompact (Left e) = evaluate (rnf (show e))
 forceCompact (Right d) = do
@@ -110,10 +111,11 @@ forceCompact (Right d) = do
   evaluate (rnf (C.textContent r))
   evaluate (rnf (map C.text (allNodes r)))
 
--- | A fold over every event; the result, forced.
+-- | A fold counting the bytes of text and CDATA; the result, forced.
 forceSax :: B.ByteString -> IO (Either XmlError Int)
 forceSax input = do
-  let r = SAX.fold SAX.defaultHandler { SAX.onText = \c t -> c + B.length t } 0 input
+  let count c t = c + B.length t
+      r = SAX.fold SAX.defaultHandler { SAX.onText = count, SAX.onCData = count } 0 input
   evaluate (rnf (either show show r))
   pure r
 
