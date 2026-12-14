@@ -142,6 +142,11 @@ fuzzTests = do
             bs <- B.readFile f
             let inputs = [ B.take c bs | c <- cuts (B.length bs) ] ++ mutations k bs
             withGuard (B.length bs + 32) \g -> mapM_ (parseAtGuard g) inputs
+    , testCase "reads stay in bounds on UTF-16 input" $
+        withGuard 4096 \g -> mapM_ (parseAtGuard g . B.pack)
+            [ [0xFF, 0xFE, 0x3C], [0xFF, 0xFE, 0x3C, 0, 0x00], [0xFF, 0xFE, 0x3C, 0, 0x00, 0xD8]
+            , [0xFF, 0xFE, 0x3C, 0, 0x00, 0xD8, 0x00], [0xFE, 0xFF, 0, 0x3C, 0xD8, 0x00, 0xDC]
+            , [0x3C, 0, 0x3F, 0, 0x78], [0, 0x3C, 0, 0x3F, 0xD8] ]
     , testCase "reads stay in bounds on tricky endings" $
         withGuard 4096 \g -> mapM_ (parseAtGuard g . B.pack . map (fromIntegral . fromEnum))
           [ "<a>&", "<a>&#", "<a>&#x", "<a>&#x4", "<a>&amp", "<a>x&lt", "<a>\r", "<a>]]", "<a>]"

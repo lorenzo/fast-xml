@@ -243,12 +243,43 @@ encodings =
         [ testCase "UTF-8 BOM" $ root "\xEF\xBB\xBF<a/>" @?= Element "a" [] []
         , testCase "UTF-16LE" $ root (utf16le "\xFEFF<a>é</a>") @?= Element "a" [] [NodeText (u "é")]
         , testCase "UTF-16BE" $ root (utf16be "\xFEFF<a>€</a>") @?= Element "a" [] [NodeText (u "€")]
+        , testCase "UTF-16 without BOM" $ do
+            root (utf16le "<?xml version='1.0'?><a>x</a>") @?= Element "a" [] [NodeText "x"]
+            root (utf16be "<?xml version='1.0'?><a>x</a>") @?= Element "a" [] [NodeText "x"]
+        , testCase "UTF-16 surrogate pairs" $
+            root (utf16le "\xFEFF<a>\x1F600\x10FFFF\x10000</a>") @?= Element "a" [] [NodeText (u "\x1F600\x10FFFF\x10000")]
+        , testCase "UTF-16 errors" $ do
+            let at bytes off msg = case parse (B.pack bytes) of
+                    Left e -> do
+                        errorOffset e @?= off
+                        assertBool (errorMessage e) (msg `isInfixOf` errorMessage e)
+                    Right _ -> assertFailure "accepted invalid UTF-16"
+                start = [0xFF, 0xFE, 0x3C, 0, 0x61, 0, 0x3E, 0]
+                end = [0x3C, 0, 0x2F, 0, 0x61, 0, 0x3E, 0]
+            at (start ++ [0x00, 0xD8] ++ end) 8 "unpaired surrogate" -- high, then not low
+            at (start ++ [0x00, 0xDC] ++ end) 8 "unpaired surrogate" -- low alone
+            at (start ++ [0x00, 0xD8]) 8 "unpaired surrogate" -- high at the end
+            at (start ++ [0x00, 0xD8, 0x00, 0xD8] ++ end) 8 "unpaired surrogate" -- two highs
+            at (start ++ [0x41]) 8 "odd number of bytes"
+            at ([0xFE, 0xFF, 0, 0x3C, 0, 0x61, 0, 0x3E, 0xD8, 0x00, 0, 0x78] ++ [0, 0x3C]) 8 "unpaired surrogate" -- big-endian
+        , testProperty "UTF-16 agrees with UTF-8" $ \(TextChars cs) ->
+            let doc = "<a>" ++ cs ++ "</a>"
+                expected = either (Left . renderError) Right (parse (u doc))
+                via enc = either (Left . renderError) Right (parse (enc ('\xFEFF' : doc)))
+             in fmap docRoot (via utf16le) === fmap docRoot expected
+                    .&&. fmap docRoot (via utf16be) === fmap docRoot expected
         , testCase "ISO-8859-1" $ root "<?xml version='1.0' encoding='ISO-8859-1'?><a>\xE9</a>" @?= Element "a" [] [NodeText (u "é")]
         , testCase "unsupported" $ "<?xml version='1.0' encoding='EBCDIC'?><a/>" `failsWith` "unsupported encoding"
         ]
   where
     utf16le = TE.encodeUtf16LE . T.pack
     utf16be = TE.encodeUtf16BE . T.pack
+
+-- | Character data drawn from all UTF-8 / UTF-16 widths.
+newtype TextChars = TextChars String deriving (Show)
+
+instance Arbitrary TextChars where
+    arbitrary = TextChars <$> listOf (elements "ab \n\x7F\x80\xE9\x7FF\x800\x20AC\xD7FF\xE000\xFFFD\x10000\x1F600\x10FFFF")
 
 namespaces :: TestTree
 namespaces =

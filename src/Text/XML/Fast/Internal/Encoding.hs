@@ -3,14 +3,16 @@ module Text.XML.Fast.Internal.Encoding (
     toUtf8,
 ) where
 
-import Control.Exception (SomeException, evaluate, try)
+import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
+import Data.ByteString.Internal qualified as BI
 import Data.ByteString.Unsafe qualified as BU
 import Data.Char (toLower)
-import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import System.IO.Unsafe (unsafePerformIO)
+import Data.Word (Word8)
+import Foreign.Ptr (Ptr)
+import Foreign.Storable (pokeByteOff)
 
 {- | Detect the encoding of the input and return it as validated UTF-8, with
 any byte order mark removed. On failure returns a byte offset (into the
@@ -19,10 +21,10 @@ original input) and a message.
 toUtf8 :: B.ByteString -> Either (Int, String) B.ByteString
 toUtf8 bs
     | B.isPrefixOf "\xEF\xBB\xBF" bs = consistent utf8Names =<< utf8 3 (BU.unsafeDrop 3 bs)
-    | B.isPrefixOf "\xFF\xFE" bs = consistent utf16Names =<< utf16 TE.decodeUtf16LE (BU.unsafeDrop 2 bs)
-    | B.isPrefixOf "\xFE\xFF" bs = consistent utf16Names =<< utf16 TE.decodeUtf16BE (BU.unsafeDrop 2 bs)
-    | B.isPrefixOf "\x00\x3C\x00\x3F" bs = utf16 TE.decodeUtf16BE bs
-    | B.isPrefixOf "\x3C\x00\x3F\x00" bs = utf16 TE.decodeUtf16LE bs
+    | B.isPrefixOf "\xFF\xFE" bs = consistent utf16Names =<< utf16 False 2 (BU.unsafeDrop 2 bs)
+    | B.isPrefixOf "\xFE\xFF" bs = consistent utf16Names =<< utf16 True 2 (BU.unsafeDrop 2 bs)
+    | B.isPrefixOf "\x00\x3C\x00\x3F" bs = utf16 True 0 bs
+    | B.isPrefixOf "\x3C\x00\x3F\x00" bs = utf16 False 0 bs
     | otherwise = case declaredEncoding bs of
         Nothing -> utf8 0 bs
         Just enc
@@ -46,12 +48,59 @@ toUtf8 bs
         | otherwise =
             let (n, _) = TE.validateUtf8Chunk b
              in Left (off + n, "invalid UTF-8 byte sequence")
-    utf16 dec b = case unsafePerformIO (try (evaluate (dec b))) of
-        Left (_ :: SomeException) -> Left (0, "invalid UTF-16 input")
-        Right t -> Right (TE.encodeUtf8 (stripBom t))
-    stripBom t = case T.uncons t of
-        Just ('\xFEFF', r) -> r
-        _ -> t
+    -- a byte order mark repeated after the one already dropped is dropped too
+    utf16 be off b = stripBom <$> utf16ToUtf8 be off b
+    stripBom b
+        | B.isPrefixOf "\xEF\xBB\xBF" b = BU.unsafeDrop 3 b
+        | otherwise = b
+
+{- | Transcode UTF-16 (big-endian if the flag is set) to UTF-8 in one pass,
+into one buffer. On failure, returns the offset of the offending bytes, plus
+@base@ (where the UTF-16 data starts in the original input), and a message.
+Rejects an odd number of bytes and unpaired surrogates.
+-}
+utf16ToUtf8 :: Bool -> Int -> B.ByteString -> Either (Int, String) B.ByteString
+utf16ToUtf8 be base src
+    | odd n = Left (base + n - 1, "invalid UTF-16 input: odd number of bytes")
+    | otherwise = case BI.unsafeCreateUptoN' (n + n `div` 2) fill of
+        -- each 2-byte unit becomes at most 3 bytes, a 4-byte pair 4 bytes
+        (out, Nothing) -> Right out
+        (_, Just bad) -> Left (base + bad, "invalid UTF-16 input: unpaired surrogate")
+  where
+    n = B.length src
+    -- the unit at byte i; i + 1 < n because n is even and i < n
+    unit i =
+        let hi = fromIntegral (BU.unsafeIndex src (if be then i else i + 1)) :: Int
+            lo = fromIntegral (BU.unsafeIndex src (if be then i + 1 else i))
+         in hi `shiftL` 8 .|. lo
+    fill :: Ptr Word8 -> IO (Int, Maybe Int)
+    fill p = go 0 0
+      where
+        w o x = pokeByteOff p o (fromIntegral x :: Word8)
+        go !i !o
+            | i >= n = pure (o, Nothing)
+            | c < 0x80 = w o c >> go (i + 2) (o + 1)
+            | c < 0x800 = do
+                w o (0xC0 .|. c `shiftR` 6)
+                w (o + 1) (0x80 .|. c .&. 0x3F)
+                go (i + 2) (o + 2)
+            | c < 0xD800 || c > 0xDFFF = do
+                w o (0xE0 .|. c `shiftR` 12)
+                w (o + 1) (0x80 .|. c `shiftR` 6 .&. 0x3F)
+                w (o + 2) (0x80 .|. c .&. 0x3F)
+                go (i + 2) (o + 3)
+            | c <= 0xDBFF && i + 3 < n
+            , d <- unit (i + 2)
+            , d >= 0xDC00 && d <= 0xDFFF = do
+                let cp = 0x10000 + ((c - 0xD800) `shiftL` 10) + (d - 0xDC00)
+                w o (0xF0 .|. cp `shiftR` 18)
+                w (o + 1) (0x80 .|. cp `shiftR` 12 .&. 0x3F)
+                w (o + 2) (0x80 .|. cp `shiftR` 6 .&. 0x3F)
+                w (o + 3) (0x80 .|. cp .&. 0x3F)
+                go (i + 4) (o + 4)
+            | otherwise = pure (o, Just i)
+          where
+            c = unit i
 
 -- | Extract the @encoding@ pseudo-attribute of an XML declaration, lowercased.
 declaredEncoding :: B.ByteString -> Maybe B.ByteString
