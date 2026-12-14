@@ -27,12 +27,14 @@ main = do
 
 * **DOM** (`Text.XML.Fast.Parser`): strict tree of `Element`s and `Node`s.
   Names, attribute values and text are UTF-8 `ByteString`s, and **zero-copy
-  slices of the input** whenever no decoding was needed.
+  slices of the input** whenever no decoding was needed (see
+  [Keeping strings after parsing](#keeping-strings-after-parsing)).
 * **Compact DOM** (`Text.XML.Fast.Compact`): the whole tree in one unboxed
   `Int` array of offsets into the input, navigated through cheap cursors.
   The garbage collector has almost nothing to trace, which makes this the
-  fastest way to get a tree out of a large document. `toElement` converts to
-  the ordinary DOM.
+  fastest way to get a tree out of a large document. `textT` and
+  `textContentT` return `Text` without validating the UTF-8 again, and
+  `toElement` converts to the ordinary DOM.
 * **SAX fold** (`Text.XML.Fast.SAX`): stream events into an accumulator
   without building a tree. Runs the same checks as the DOM parser.
 * **Full well-formedness checking**: valid UTF-8, legal XML characters
@@ -81,6 +83,28 @@ import qualified Text.XML.Fast.SAX as SAX
 countElements :: B.ByteString -> Either X.XmlError Int
 countElements = SAX.fold SAX.defaultHandler { SAX.onStartElement = \n _ _ -> n + 1 } 0
 ```
+
+### Keeping strings after parsing
+
+Strings that needed no decoding point into the input buffer, and the
+garbage collector frees whole buffers, never parts of one. So any such
+string you keep keeps the **entire input** alive: ten titles kept from a
+20 MB file hold on to all 20 MB. While you still hold the document that
+costs nothing. If you keep a few strings after you're done with it, copy
+them:
+
+```haskell
+-- each title holds only its own bytes; the input can be freed
+titles doc = map (B.copy . X.textContent) (X.descendantsNamed "title" (X.docRoot doc))
+
+-- keep one subtree: all of its strings are copied into one new buffer
+config doc = X.copyElement <$> X.child "config" (X.docRoot doc)
+```
+
+Don't copy what you only use while the document is around. The same goes
+for the compact DOM and SAX callbacks. The
+[`Text.XML.Fast`](src/Text/XML/Fast.hs) module documentation lists which
+strings share the input.
 
 ### What "non-validating" leaves out
 
@@ -164,11 +188,11 @@ characters, which xeno and hexml skip.
 | module | contents |
 |---|---|
 | `Text.XML.Fast` | re-exports the four modules below |
-| `Text.XML.Fast.Types` | `Document`, `Element`, `Node`, `Attribute`, `XmlError`, `ParseOptions` |
+| `Text.XML.Fast.Types` | `Document`, `Element`, `Node`, `Attribute`, `XmlError`, `ParseOptions`, `copyElement` |
 | `Text.XML.Fast.Parser` | `parse`, `parseWith`, `parseElement` |
 | `Text.XML.Fast.Render` | `render`, `renderBuilder`, `renderElement`, escaping |
 | `Text.XML.Fast.Query` | navigation helpers |
-| `Text.XML.Fast.Compact` | array-backed DOM: `parse`, `root`, `children`, `name`, `attr`, `textContent`, `toElement`, ... |
+| `Text.XML.Fast.Compact` | array-backed DOM: `parse`, `root`, `children`, `name`, `attr`, `textContent`, `textT`, `toElement`, ... |
 | `Text.XML.Fast.SAX` | `Handler`, `fold`, `foldWith` |
 | `Text.XML.Fast.Namespace` | `QName`, `resolve`, `resolveElement` |
 

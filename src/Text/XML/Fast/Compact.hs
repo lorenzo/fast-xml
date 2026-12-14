@@ -21,7 +21,11 @@
 --   pure (map C.textContent (C.descendantsNamed \"title\" (C.root doc)))
 -- @
 --
--- A 'Document' keeps the whole input buffer alive: strings are slices of it.
+-- A 'Document' keeps the whole input buffer alive, and so do the strings
+-- returned by 'name', 'text', 'attr' and the rest, which are mostly slices of
+-- it. To keep part of a large document without the rest, copy the strings
+-- you keep, or convert a subtree with 'toElement' and copy it with
+-- 'Text.XML.Fast.Types.copyElement'. See "Text.XML.Fast#memory".
 --
 -- Text containing references or carriage returns is checked while parsing
 -- but decoded only when it is read: 'text' and 'textContent' decode such
@@ -713,7 +717,7 @@ isElement (Node d i) = at d i == tElement
 {-# INLINE isElement #-}
 
 -- | The name of an element, or the target of a processing instruction;
--- empty for other nodes.
+-- empty for other nodes. A slice of the input: see "Text.XML.Fast#memory".
 name :: Node -> B.ByteString
 name (Node d i)
   | t == tElement || t == tPI = str d (at d (i + 1)) (at d (i + 2))
@@ -721,7 +725,10 @@ name (Node d i)
   where t = at d i
 
 -- | The content of a text, CDATA or comment node, or the data of a
--- processing instruction; empty for elements (see 'textContent').
+-- processing instruction; empty for elements (see 'textContent'). Text with
+-- references is decoded into a new string on each call; anything else is a
+-- slice of the input (or, next to entities containing markup, of the buffer
+-- of values decoded while parsing). See "Text.XML.Fast#memory".
 text :: Node -> B.ByteString
 text (Node d i)
   | t == tElement = B.empty
@@ -730,10 +737,10 @@ text (Node d i)
   where t = at d i
 
 -- | 'text' as 'T.Text'. The input was validated as UTF-8 when it was
--- parsed, so this does not validate again. The result shares memory with
--- the document (it keeps the input buffer alive) unless the input buffer
--- was not allocated by GHC, in which case it is a copy; use 'T.copy' to
--- keep a small string without the document.
+-- parsed, so this does not validate again. It shares memory exactly as
+-- 'text' does (see "Text.XML.Fast#memory"), except when the input buffer
+-- was not allocated by GHC (memory-mapped, say), when it is a copy. Use
+-- 'T.copy' to keep a small string without the document.
 textT :: Node -> T.Text
 textT = utf8Text . text
 
@@ -874,12 +881,16 @@ decodeRawPieces ents = B.concat . go
       Just (c, _) | w <- predefinedByte c (B.length ref) ref, w /= 0 -> B.singleton w
       _ -> M.findWithDefault B.empty ref ents
 
+-- | The attributes of an element, in document order. Names and values are
+-- slices of the input, or of a buffer of values decoded while parsing: see
+-- "Text.XML.Fast#memory".
 attributes :: Node -> [Attribute]
 attributes (Node d i)
   | at d i /= tElement = []
   | otherwise = [ Attribute (str d (at d j) (at d (j + 1))) (str d (at d (j + 2)) (at d (j + 3)))
                 | k <- [0 .. at d (i + 3) - 1], let j = i + 5 + 4 * k ]
 
+-- | The value of an attribute of an element, shared like 'attributes'.
 attr :: B.ByteString -> Node -> Maybe B.ByteString
 attr n (Node d i)
   | at d i /= tElement = Nothing
@@ -939,7 +950,8 @@ descendantsNamed :: B.ByteString -> Node -> [Node]
 descendantsNamed n = filter ((== n) . name) . descendants
 
 -- | Concatenated text and CDATA of all descendants. Decodes raw text
--- straight into the result.
+-- straight into the result. For an element, always a new string of its own,
+-- built on each call.
 textContent :: Node -> B.ByteString
 textContent nd@(Node d i)
   | at d i /= tElement = text nd
@@ -983,6 +995,7 @@ textContent nd@(Node d i)
       where t = at d j
 
 -- | 'textContent' as 'T.Text', without validating it again (see 'textT').
+-- For an element, a new string of its own.
 textContentT :: Node -> T.Text
 textContentT = utf8Text . textContent
 

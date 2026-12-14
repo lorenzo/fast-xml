@@ -43,13 +43,17 @@ descendants e = concatMap (\c -> c : descendants c) (children e)
 descendantsNamed :: B.ByteString -> Element -> [Element]
 descendantsNamed n = filter ((== n) . elementName) . descendants
 
+-- | The value of an attribute. May share the input buffer: see
+-- "Text.XML.Fast#memory".
 attr :: B.ByteString -> Element -> Maybe B.ByteString
 attr n e = go (elementAttrs e)
   where go [] = Nothing
         go (Attribute k v : rest) = if k == n then Just v else go rest
 {-# INLINE attr #-}
 
--- | Concatenated character data (text and CDATA) of all descendants.
+-- | Concatenated character data (text and CDATA) of all descendants. When
+-- there is a single piece, it is returned as it is, and may share the input
+-- buffer: see "Text.XML.Fast#memory".
 textContent :: Element -> B.ByteString
 textContent = B.concat . go
   where
@@ -60,7 +64,8 @@ textContent = B.concat . go
       NodeElement c -> go c
       _ -> []
 
--- | Character data directly inside the element.
+-- | Character data directly inside the element. May share the input buffer
+-- like 'textContent'.
 ownText :: Element -> B.ByteString
 ownText e = B.concat [ t | n <- elementChildren e, t <- case n of
                              NodeText x -> [x]; NodeCData x -> [x]; _ -> [] ]

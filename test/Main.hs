@@ -3,6 +3,9 @@ module Main (main) where
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Unsafe as BU
+import qualified Data.ByteString.Internal as BI
+import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
+import Foreign.Ptr (minusPtr, nullPtr)
 import Foreign.Marshal.Alloc (mallocBytes)
 import Foreign.Marshal.Utils (copyBytes)
 import Data.Either (isLeft)
@@ -317,6 +320,18 @@ compact = testGroup "compact DOM"
       map C.kind (C.children r) @?= [C.TextNode, C.ElementNode]
       map C.text (C.children r) @?= ["a&bT\nc", ""]
       C.textContent r @?= "a&bT\ncA"
+  , testCase "copyElement" $ do
+      let inputs =
+            [ "<a/>", "<a x='1'/>", "<a>t</a>"
+            , "<!DOCTYPE r [<!ENTITY e 'E'>]><r xmlns:p='u' p:k='v' j=''><p:i>a&amp;b&e;</p:i><![CDATA[c]]><!--m--><?pi d?><e/>\r\nt</r>" ]
+      mapM_ (\i -> do
+        let input = B.copy i
+            Right doc = parse input
+            e = docRoot doc
+            e' = copyElement e
+        e' @?= e
+        assertBool ("shares the input: " ++ show i) (all (not . inside input) (strings e'))) inputs
+  , testProperty "copyElement equals the original" $ \(Doc e) -> copyElement e === e
   , testCase "Text accessors" $ do
       let check input = do
             let Right d = C.parse input
@@ -421,3 +436,22 @@ noCdEnd :: B.ByteString -> B.ByteString
 noCdEnd t = case B.breakSubstring "]]>" t of
   (a, r) | B.null r -> a
          | otherwise -> noCdEnd (a <> B.drop 3 r)
+
+-- | Every string of an element.
+strings :: Element -> [B.ByteString]
+strings (Element n as cs) = n : concatMap (\(Attribute a v) -> [a, v]) as ++ concatMap node cs
+  where
+    node = \case
+      NodeElement e -> strings e
+      NodeText t -> [t]
+      NodeCData t -> [t]
+      NodeComment t -> [t]
+      NodeInstruction (Instruction a b) -> [a, b]
+
+-- | Whether a non-empty string points into a buffer.
+inside :: B.ByteString -> B.ByteString -> Bool
+inside buf s = not (B.null s) && p >= b && p < b + B.length buf
+  where
+    addr (BI.BS fp _) = unsafeForeignPtrToPtr fp `minusPtr` nullPtr
+    p = addr s
+    b = addr buf

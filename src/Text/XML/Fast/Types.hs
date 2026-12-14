@@ -3,9 +3,10 @@
 --
 -- All names and character data are UTF-8 encoded strict 'ByteString's. When a
 -- value did not need any decoding (no entity or character references, no
--- line-ending normalisation), it is a zero-copy slice of the input buffer.
--- Use 'Data.ByteString.copy' if you need to retain a small piece of a large
--- document without keeping the whole input alive.
+-- line-ending normalisation), it is a zero-copy slice of the input buffer,
+-- and keeps the whole input alive: see "Text.XML.Fast#memory". Use
+-- 'Data.ByteString.copy' for single strings, or 'copyElement' for a subtree,
+-- to keep a small piece of a large document without the rest of it.
 module Text.XML.Fast.Types
   ( -- * Documents
     Document (..)
@@ -19,6 +20,7 @@ module Text.XML.Fast.Types
   , Attribute (..)
   , Node (..)
   , Instruction (..)
+  , copyElement
     -- * Errors
   , XmlError (..)
   , renderError
@@ -29,6 +31,8 @@ module Text.XML.Fast.Types
 
 import Control.DeepSeq (NFData (..))
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as B
+import qualified Data.ByteString.Unsafe as BU
 import GHC.Generics (Generic)
 
 -- | A complete XML document.
@@ -106,6 +110,56 @@ data Element = Element
 -- StrictData) are not re-boxed just to be forced.
 instance NFData Element where
   rnf (Element _ as cs) = rnf as `seq` rnf cs
+
+-- | A copy of an element whose strings live in one new buffer of their total
+-- size, instead of pointing into the input. Keep the copy of the part of a
+-- large document you need, drop the rest, and the input can be freed (see
+-- "Text.XML.Fast#memory"). The copy is equal to the original.
+copyElement :: Element -> Element
+copyElement e0 = fst (element e0 0)
+  where
+    -- B.concat returns a single non-empty string as it is, without copying
+    buf = case filter (not . B.null) (elementStrings e0 []) of
+      [x] -> B.copy x
+      xs -> B.concat xs
+    take' s off
+      | B.null s = (B.empty, off)
+      | otherwise = let n = B.length s in (BU.unsafeTake n (BU.unsafeDrop off buf), off + n)
+    element (Element n as cs) off0 =
+      let (n', off1) = take' n off0
+          (as', off2) = mapAcc attr as off1
+          (cs', off3) = mapAcc node cs off2
+      in (Element n' as' cs', off3)
+    attr (Attribute n v) off0 =
+      let (n', off1) = take' n off0
+          (v', off2) = take' v off1
+      in (Attribute n' v', off2)
+    node nd off = case nd of
+      NodeElement e -> let (e', o) = element e off in (NodeElement e', o)
+      NodeText t -> let (t', o) = take' t off in (NodeText t', o)
+      NodeCData t -> let (t', o) = take' t off in (NodeCData t', o)
+      NodeComment t -> let (t', o) = take' t off in (NodeComment t', o)
+      NodeInstruction (Instruction a b) ->
+        let (a', o1) = take' a off
+            (b', o2) = take' b o1
+        in (NodeInstruction (Instruction a' b'), o2)
+    mapAcc _ [] off = ([], off)
+    mapAcc f (x : xs) off =
+      let (y, off1) = f x off
+          (ys, off2) = mapAcc f xs off1
+      in (y : ys, off2)
+
+-- | The strings of an element in the order 'copyElement' lays them out.
+elementStrings :: Element -> [ByteString] -> [ByteString]
+elementStrings (Element n as cs) rest =
+  n : foldr (\(Attribute a v) r -> a : v : r) (foldr node rest cs) as
+  where
+    node nd r = case nd of
+      NodeElement e -> elementStrings e r
+      NodeText t -> t : r
+      NodeCData t -> t : r
+      NodeComment t -> t : r
+      NodeInstruction (Instruction a b) -> a : b : r
 
 -- | An attribute with its normalised value (references expanded,
 -- whitespace normalised as required by XML 1.0 §3.3.3).

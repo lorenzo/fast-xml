@@ -22,6 +22,9 @@ import Text.XML.Fast.Types
 
 -- | Callbacks. The accumulator is forced to WHNF after every event.
 --
+-- Strings passed to callbacks may be slices of the input: keeping one in
+-- the accumulator keeps the whole input alive. See "Text.XML.Fast#memory".
+--
 -- Character data is reported in maximal runs, except that the expansion of
 -- an entity containing markup may split a run into several 'onText' events.
 data Handler s = Handler
