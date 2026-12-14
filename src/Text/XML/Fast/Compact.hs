@@ -21,6 +21,12 @@
 -- @
 --
 -- A 'Document' keeps the whole input buffer alive: strings are slices of it.
+--
+-- Text containing references or carriage returns is checked while parsing
+-- but decoded only when it is read: 'text' and 'textContent' decode such
+-- nodes each time they are called (other text is returned as a slice).
+-- Entity references whose replacement text contains markup are expanded
+-- while parsing, as they produce nodes.
 module Text.XML.Fast.Compact
   ( -- * Parsing
     Document
@@ -52,7 +58,7 @@ module Text.XML.Fast.Compact
   , toDocument
   ) where
 
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.Bits (shiftR, (.&.), (.|.))
 import Data.Word (Word8)
 import Control.Monad.ST (ST, runST)
@@ -67,10 +73,12 @@ import Data.Primitive.MutVar
 import Data.Primitive.PrimArray
 import Foreign.ForeignPtr (withForeignPtr)
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
-import Foreign.Ptr (minusPtr, nullPtr)
+import Foreign.Marshal.Utils (copyBytes)
+import Foreign.Ptr (Ptr, castPtr, minusPtr, nullPtr, plusPtr)
+import Foreign.Storable (pokeByteOff)
 import GHC.Exts (Int (I#), int2Addr#)
 import FlatParse.Stateful
-  (ParserST, Result (..), ask, eof, liftST, local, runParserST, (<|>))
+  (ParserST, Pos (..), Result (..), ask, eof, getPos, liftST, local, runParserST, setPos, (<|>))
 
 import Text.XML.Fast.Internal.Encoding (toUtf8)
 import Text.XML.Fast.Internal.Prim (matchEndName)
@@ -88,6 +96,8 @@ import qualified Text.XML.Fast.Types as T
 --                (attrNameOff, attrNameLen, valueOff, valueLen) * attrCount
 --                ...children follow, up to index `end`
 --   text         1, off, len
+--   raw text     5, off, len   (an input slice with references or CRs,
+--                               decoded on access, see 'decodeRaw')
 --   CDATA        2, off, len
 --   comment      3, off, len
 --   PI           4, targetOff, targetLen, dataOff, dataLen
@@ -95,8 +105,8 @@ import qualified Text.XML.Fast.Types as T
 -- An offset >= 0 points into the input; an offset o < 0 points to position
 -- (-o - 1) of the side buffer.
 
-tElement, tText, tCData, tComment, tPI :: Int
-tElement = 0; tText = 1; tCData = 2; tComment = 3; tPI = 4
+tElement, tText, tCData, tComment, tPI, tRaw :: Int
+tElement = 0; tText = 1; tCData = 2; tComment = 3; tPI = 4; tRaw = 5
 
 -- | A parsed document.
 data Document = Document
@@ -105,6 +115,9 @@ data Document = Document
   , cdNodes  :: PrimArray Int
   , cdProlog :: Prolog
   , cdEpilog :: [Misc]
+  , cdEntities :: M.Map B.ByteString B.ByteString
+    -- ^ replacement text of the plain-text general entities, for decoding
+    -- raw text records
   }
 
 -- | A cursor pointing at a node of a 'Document'.
@@ -126,13 +139,13 @@ parseWith opts input = case toUtf8 input of
     b <- newBuilder bs
     r <- runParserST (document b) (initialEnv opts) 0 bs
     case r of
-      OK (pro, epi) _ _ -> Right <$> finish b pro epi
+      OK (pro, epi, env) _ _ -> Right <$> finish b pro epi env
       Err (PErr pos msg) -> pure (Left (mkError bs (B.length bs - pos) msg))
       Fail -> pure (Left (mkError bs 0 "malformed document"))
 
 type PS s = ParserST s Env PErr
 
-document :: Builder s -> PS s (Prolog, [Misc])
+document :: Builder s -> PS s (Prolog, [Misc], Env)
 document b = do
   (pro, env) <- prolog'
   local (const env) do
@@ -144,7 +157,7 @@ document b = do
       element b
       epi <- miscs
       eof <|> (failAt "unexpected content after the root element")
-      pure (pro, epi)
+      pure (pro, epi, env)
   where prolog' = L.prolog
 
 -- | The root element, after @<@.
@@ -206,8 +219,22 @@ content b inEnt base = go base
   where
     go !cur = do
       t <- charData
-      liftST (textBS b t)
-      c <- peekByte
+      c0 <- peekByte
+      if not inEnt && (c0 == 0x26 || c0 == 0x0D)
+        then do
+          -- a reference or CR: unless text is already open (after an entity
+          -- expansion), keep the run as raw text
+          open <- liftST (readPrimArray (bState b) 1)
+          if open < 0
+            then rawRun b (inputOffset b t) (not (B.null t))
+            else liftST (textBS b t)
+          c <- peekByte
+          dispatch cur c
+        else do
+          liftST (textBS b t)
+          dispatch cur c0
+
+    dispatch !cur c =
       case c of
         0x3C -> markupKind >>= \case
           MStartTag -> do
@@ -243,6 +270,8 @@ content b inEnt base = go base
             if simple
               then countExpansion (B.length txt) >> liftST (textBS b txt) >> go cur
               else do
+                env <- ask
+                liftST (materialize b (envEntities env))
                 (env', cnt) <- enterEntity n txt
                 r <- liftST (runParserST (content b True cur <* entityEnd) env' cnt txt)
                 entityResult n r
@@ -260,6 +289,45 @@ content b inEnt base = go base
         -1 | inEnt && cur == base -> pure ()
            | otherwise -> failAt "unexpected end of input: unclosed element"
         _ -> failAt "illegal character in content"
+
+-- | Continue a run of character data at top level that has reached a
+-- reference or a CR: scan on through references and line ends without
+-- decoding them, and store the run as a raw text record (a slice of the
+-- input, decoded on access). References are still checked (declared, valid
+-- characters, expansion limit). Stops before an entity reference whose
+-- replacement text contains markup, which the caller expands.
+--
+-- @start@ is the input offset where the run began; @out@ whether the text
+-- so far decodes to at least one character (a run of references to empty
+-- entities makes no node). Kept out of line: the common case, text without
+-- references, never gets here.
+rawRun :: Builder s -> Int -> Bool -> PS s ()
+rawRun b start = go
+  where
+    go !out = do
+      c <- peekByte
+      Pos here <- getPos
+      case c of
+        0x26 -> reference >>= \case
+          RefCode _ -> more True
+          RefEntity n -> do
+            (txt, simple) <- lookupGeneral n
+            if simple
+              then countExpansion (B.length txt) >> more (out || not (B.null txt))
+              else setPos (Pos here) >> finish' here out
+        0x0D -> do
+          skipUnsafe 1
+          n <- peekByte
+          if n == 0x0A then skipUnsafe 1 else pure ()
+          more True
+        _ -> finish' here out
+    more !out = do
+      t <- charData
+      go (out || not (B.null t))
+    finish' here out =
+      liftST (emitRun b start (B.length (bInput b) - here - start) (if out then 1 else 2))
+{-# NOINLINE rawRun #-}
+
 
 --------------------------------------------------------------------------------
 -- Builder
@@ -413,6 +481,43 @@ textCode b c = do
     _ -> w 0 (0xF0 .|. shiftR c 18) >> w 1 (0x80 .|. shiftR c 12 .&. 0x3F)
            >> w 2 (0x80 .|. shiftR c 6 .&. 0x3F) >> w 3 (0x80 .|. c .&. 0x3F)
 
+-- | The input offset of a slice of the input.
+inputOffset :: Builder s -> B.ByteString -> Int
+inputOffset b (BI.BS fp _) = (unsafeForeignPtrToPtr fp `minusPtr` nullPtr) - bBase b
+{-# INLINE inputOffset #-}
+
+-- | Record a run of character data found by 'rawRun' and leave it open
+-- (@k@: 0 plain text, 1 raw text, 2 nothing).
+emitRun :: Builder s -> Int -> Int -> Int -> ST s ()
+emitRun b off len k
+  | len == 0 || k == 2 = pure ()
+  | otherwise = do
+      (arr, i) <- reserve b 3
+      writePrimArray arr i (if k == 1 then tRaw else tText)
+      writePrimArray arr (i + 1) off
+      writePrimArray arr (i + 2) len
+      writePrimArray (bState b) 1 i
+{-# INLINE emitRun #-}
+
+-- | If the open text record is raw, decode it into the side buffer so that
+-- more text can be appended to it.
+materialize :: Builder s -> M.Map B.ByteString Entity -> ST s ()
+materialize b ents = do
+  prev <- readPrimArray (bState b) 1
+  unless (prev < 0) do
+    arr <- readMutVar (bNodes b)
+    tag <- readPrimArray arr prev
+    when (tag == tRaw) do
+      off <- readPrimArray arr (prev + 1)
+      len <- readPrimArray arr (prev + 2)
+      let simple = M.mapMaybe (\case InternalEntity t True -> Just t; _ -> Nothing) ents
+          t = decodeRaw simple (BU.unsafeTake len (BU.unsafeDrop off (bInput b)))
+      o <- strRef b t
+      arr' <- readMutVar (bNodes b)
+      writePrimArray arr' prev tText
+      writePrimArray arr' (prev + 1) o
+      writePrimArray arr' (prev + 2) (B.length t)
+
 noText :: Builder s -> ST s ()
 noText b = writePrimArray (bState b) 1 (-1)
 {-# INLINE noText #-}
@@ -554,8 +659,8 @@ closeElement b i = do
   noText b
 {-# INLINE closeElement #-}
 
-finish :: Builder s -> Prolog -> [Misc] -> ST s Document
-finish b pro epi = do
+finish :: Builder s -> Prolog -> [Misc] -> Env -> ST s Document
+finish b pro epi env = do
   arr <- readMutVar (bNodes b)
   used <- readPrimArray (bState b) 0
   shrinkMutablePrimArray arr used
@@ -564,7 +669,8 @@ finish b pro epi = do
   side <- if sideLen == 0 then pure B.empty else do
     mba <- readMutVar (bSide b)
     unsafeIOToST $ BI.create sideLen \ptr -> unsafeSTToIO (copyMutableByteArrayToPtr ptr mba 0 sideLen)
-  pure (Document (bInput b) side nodes pro epi)
+  let ents = M.mapMaybe (\case InternalEntity t True -> Just t; _ -> Nothing) (envEntities env)
+  pure (Document (bInput b) side nodes pro epi ents)
 
 --------------------------------------------------------------------------------
 -- Access
@@ -592,10 +698,10 @@ str d off len
 kind :: Node -> NodeKind
 kind (Node d i) = case at d i of
   0 -> ElementNode
-  1 -> TextNode
   2 -> CDataNode
   3 -> CommentNode
-  _ -> InstructionNode
+  4 -> InstructionNode
+  _ -> TextNode
 
 isElement :: Node -> Bool
 isElement (Node d i) = at d i == tElement
@@ -615,8 +721,145 @@ text :: Node -> B.ByteString
 text (Node d i)
   | t == tElement = B.empty
   | t == tPI = str d (at d (i + 3)) (at d (i + 4))
-  | otherwise = str d (at d (i + 1)) (at d (i + 2))
+  | otherwise = textAt d i
   where t = at d i
+
+-- | The string of a text, raw text, CDATA or comment record.
+textAt :: Document -> Int -> B.ByteString
+textAt d j
+  | at d j == tRaw = decodeRaw (cdEntities d) s
+  | otherwise = s
+  where s = str d (at d (j + 1)) (at d (j + 2))
+
+-- | Decode a raw text record: references and line ends, as the parser would
+-- have. The slice was checked when it was parsed, so this does not
+-- validate.
+--
+-- Predefined and character references never decode to more bytes than
+-- they take up, so the common case writes into one buffer of the slice's
+-- size in a single pass, copying the text between references in bulk. A
+-- reference to a declared text entity can expand, and switches to
+-- 'decodeRawPieces'.
+decodeRaw :: M.Map B.ByteString B.ByteString -> B.ByteString -> B.ByteString
+decodeRaw ents src = case BI.unsafeCreateUptoN' (B.length src) fill of
+  (out, True) -> out
+  (_, False) -> decodeRawPieces ents src
+  where
+    fill dst = do
+      n <- decodeInto src dst
+      pure (max n 0, n >= 0)
+{-# NOINLINE decodeRaw #-}
+
+-- | Decode a raw slice into a buffer of at least its length; returns the
+-- number of bytes written, or -1 if it refers to a declared text entity
+-- (which can expand: use 'decodeRawPieces').
+decodeInto :: B.ByteString -> Ptr Word8 -> IO Int
+decodeInto src dst = BU.unsafeUseAsCString src \csrc -> loop (castPtr csrc) 0 0
+  where
+    len = B.length src
+    at' i = BU.unsafeIndex src i
+    -- the next '&' or CR at or after i (or len)
+    special !i !lim
+      | i >= len = len
+      | i >= lim = case B.findIndex (\w -> w == 0x26 || w == 0x0D) (BU.unsafeDrop i src) of
+          Just k -> i + k
+          Nothing -> len
+      | otherwise = let w = at' i in if w == 0x26 || w == 0x0D then i else special (i + 1) lim
+    semi !i = if at' i == 0x3B then i else semi (i + 1)
+    loop :: Ptr Word8 -> Int -> Int -> IO Int
+    loop sp !i !o = do
+      let !j = special i (i + 32)
+          !plain = j - i
+      when (plain > 0) (copyBytes (dst `plusPtr` o) (sp `plusPtr` i) plain)
+      let !o1 = o + plain
+      if j >= len then pure o1
+      else if at' j == 0x0D then do
+        pokeByteOff dst o1 (0x0A :: Word8)
+        loop sp (if j + 1 < len && at' (j + 1) == 0x0A then j + 2 else j + 1) (o1 + 1)
+      else do
+        let !k = semi (j + 1)
+        if at' (j + 1) == 0x23
+          then do
+            !n <- writeUtf8 dst o1 (codeAt (j + 2) k)
+            loop sp (k + 1) (o1 + n)
+          else case predefinedAt (j + 1) (k - j - 1) of
+            0 -> pure (-1)
+            w -> pokeByteOff dst o1 w >> loop sp (k + 1) (o1 + 1)
+    -- the code point of the digits in [i, k)
+    codeAt i k
+      | at' i == 0x78 = go16 (i + 1) 0
+      | otherwise = go10 i 0
+      where
+        go10 !j !acc = if j >= k then acc else go10 (j + 1) (acc * 10 + fromIntegral (at' j) - 48)
+        go16 !j !acc = if j >= k then acc else go16 (j + 1) (acc * 16 + hexVal (at' j))
+    hexVal w
+      | w <= 0x39 = fromIntegral w - 48
+      | w >= 0x61 = fromIntegral w - 87
+      | otherwise = fromIntegral w - 55
+    -- the byte a predefined entity name at i of length n stands for, or 0
+    predefinedAt i n = case at' i of
+      0x61 | n == 3 && at' (i + 1) == 0x6D && at' (i + 2) == 0x70 -> 0x26
+           | n == 4 && at' (i + 1) == 0x70 && at' (i + 2) == 0x6F && at' (i + 3) == 0x73 -> 0x27
+      0x6C | n == 2 && at' (i + 1) == 0x74 -> 0x3C
+      0x67 | n == 2 && at' (i + 1) == 0x74 -> 0x3E
+      0x71 | n == 4 && at' (i + 1) == 0x75 && at' (i + 2) == 0x6F && at' (i + 3) == 0x74 -> 0x22
+      _ -> 0 :: Word8
+
+-- | The byte a predefined entity name stands for, or 0.
+predefinedByte :: Word8 -> Int -> B.ByteString -> Word8
+predefinedByte c n ref = case c of
+  0x61 | n == 3 && ref == "amp" -> 0x26
+       | n == 4 && ref == "apos" -> 0x27
+  0x6C | n == 2 && ref == "lt" -> 0x3C
+  0x67 | n == 2 && ref == "gt" -> 0x3E
+  0x71 | n == 4 && ref == "quot" -> 0x22
+  _ -> 0
+
+-- | The value of the digits of a character reference (after @&#@).
+charCode :: B.ByteString -> Int
+charCode num = case B.uncons num of
+  Just (0x78, h) -> B.foldl' (\a w -> a * 16 + hexVal w) 0 h
+  _ -> B.foldl' (\a w -> a * 10 + fromIntegral w - 48) 0 num
+  where
+    hexVal w
+      | w <= 0x39 = fromIntegral w - 48
+      | w >= 0x61 = fromIntegral w - 87
+      | otherwise = fromIntegral w - 55
+
+-- | Write a code point as UTF-8; returns the number of bytes.
+writeUtf8 :: Ptr Word8 -> Int -> Int -> IO Int
+writeUtf8 p o c
+  | c < 0x80 = w 0 c >> pure 1
+  | c < 0x800 = w 0 (0xC0 .|. shiftR c 6) >> w 1 (0x80 .|. c .&. 0x3F) >> pure 2
+  | c < 0x10000 = w 0 (0xE0 .|. shiftR c 12) >> w 1 (0x80 .|. shiftR c 6 .&. 0x3F)
+                  >> w 2 (0x80 .|. c .&. 0x3F) >> pure 3
+  | otherwise = w 0 (0xF0 .|. shiftR c 18) >> w 1 (0x80 .|. shiftR c 12 .&. 0x3F)
+                >> w 2 (0x80 .|. shiftR c 6 .&. 0x3F) >> w 3 (0x80 .|. c .&. 0x3F) >> pure 4
+  where w i x = pokeByteOff p (o + i) (fromIntegral x :: Word8)
+
+-- | 'decodeRaw' for text that refers to declared entities. Named references
+-- other than the predefined ones are looked up in the plain-text entities;
+-- a missing one (an undeclared entity that the parser was allowed to skip)
+-- decodes to nothing.
+decodeRawPieces :: M.Map B.ByteString B.ByteString -> B.ByteString -> B.ByteString
+decodeRawPieces ents = B.concat . go
+  where
+    go s = case B.findIndex (\w -> w == 0x26 || w == 0x0D) s of
+      Nothing -> [s | not (B.null s)]
+      Just i ->
+        let pre = BU.unsafeTake i s
+            rest = BU.unsafeDrop (i + 1) s
+            more
+              | BU.unsafeIndex s i == 0x0D =
+                  "\n" : go (if not (B.null rest) && BU.unsafeHead rest == 0x0A then BU.unsafeTail rest else rest)
+              | otherwise =
+                  let (ref, r) = B.break (== 0x3B) rest
+                  in refText ref : go (B.drop 1 r)
+        in if B.null pre then more else pre : more
+    refText ref = case B.uncons ref of
+      Just (0x23, num) -> encodeChar (charCode num)
+      Just (c, _) | w <- predefinedByte c (B.length ref) ref, w /= 0 -> B.singleton w
+      _ -> M.findWithDefault B.empty ref ents
 
 attributes :: Node -> [Attribute]
 attributes (Node d i)
@@ -682,17 +925,48 @@ descendants (Node d i)
 descendantsNamed :: B.ByteString -> Node -> [Node]
 descendantsNamed n = filter ((== n) . name) . descendants
 
--- | Concatenated text and CDATA of all descendants.
+-- | Concatenated text and CDATA of all descendants. Decodes raw text
+-- straight into the result.
 textContent :: Node -> B.ByteString
 textContent nd@(Node d i)
   | at d i /= tElement = text nd
-  | otherwise = B.concat (go (i + 5 + 4 * at d (i + 3)))
+  | otherwise = case BI.unsafeCreateUptoN' bound fill of
+      (out, True) -> out
+      (_, False) -> B.concat (pieces first)
   where
+    first = i + 5 + 4 * at d (i + 3)
     end = at d (i + 4)
-    go j | j >= end = []
-         | t == tText || t == tCData = str d (at d (j + 1)) (at d (j + 2)) : go (j + 3)
-         | t == tElement = go (j + 5 + 4 * at d (j + 3))
-         | otherwise = go (next d j)
+    isText t = t == tText || t == tCData || t == tRaw
+    -- decoding never makes a raw record longer, except through declared
+    -- entities (then 'fill' gives up and the pieces are concatenated)
+    bound = go first 0
+      where
+        go !j !acc
+          | j >= end = acc
+          | isText t = go (j + 3) (acc + at d (j + 2))
+          | t == tElement = go (j + 5 + 4 * at d (j + 3)) acc
+          | otherwise = go (next d j) acc
+          where t = at d j
+    fill :: Ptr Word8 -> IO (Int, Bool)
+    fill dst = go first 0
+      where
+        go !j !o
+          | j >= end = pure (o, True)
+          | t == tRaw = do
+              n <- decodeInto (str d (at d (j + 1)) (at d (j + 2))) (dst `plusPtr` o)
+              if n < 0 then pure (o, False) else go (j + 3) (o + n)
+          | isText t = do
+              let s' = str d (at d (j + 1)) (at d (j + 2))
+              BU.unsafeUseAsCStringLen s' \(p, l) -> copyBytes (dst `plusPtr` o) (castPtr p) l
+              go (j + 3) (o + B.length s')
+          | t == tElement = go (j + 5 + 4 * at d (j + 3)) o
+          | otherwise = go (next d j) o
+          where t = at d j
+    pieces j
+      | j >= end = []
+      | isText t = let !x = textAt d j in x : pieces (j + 3)
+      | t == tElement = pieces (j + 5 + 4 * at d (j + 3))
+      | otherwise = pieces (next d j)
       where t = at d j
 
 -- | Convert to the ordinary DOM. Only valid for element nodes.

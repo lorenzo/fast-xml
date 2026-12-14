@@ -294,6 +294,30 @@ compact = testGroup "compact DOM"
             [c] -> 1 + depth c
             _ -> 1 :: Int
       depth (C.root d) @?= n
+  , testCase "raw text with references" $ mapM_ sameAsDom
+      [ "<a>x&amp;y&#233;&#x1F600;&lt;&gt;&quot;&apos;z</a>"
+      , "<a>line\r\nnext\rlast\r</a>", "<a>\r\n</a>", "<a>&amp;</a>"
+      , "<!DOCTYPE a [<!ENTITY e ''><!ENTITY t 'T'>]><a>&e;&e;</a>"
+      , "<!DOCTYPE a [<!ENTITY e ''><!ENTITY t 'T'>]><a>&e;x&e;<b/>&e;&t;&e;</a>"
+      , "<!DOCTYPE a SYSTEM 'x.dtd'><a>&u;x&u;</a>", "<!DOCTYPE a SYSTEM 'x.dtd'><a>&u;</a>"
+      , "<!DOCTYPE a [<!ENTITY m 'q<b/>r'>]><a>x&amp;y&m;z&#65;</a>"
+      , "<!DOCTYPE a [<!ENTITY m 'q<b/>r'>]><a>x\r\ny&m;&m;</a>"
+      , "<!DOCTYPE a [<!ENTITY m '<b/>'><!ENTITY e ''>]><a>&e;&m;&e;</a>"
+      , "<a>x&undeclared;</a>", "<a>x&#0;</a>", "<a>x&amp</a>", "<a>]]&gt;</a>", "<a>x]]>y</a>"
+      , "<a>&#x10FFFF;&#9;&#1234;&#x41;&#X41;x\r\n\r\r&lt;&#65536;&#xFFFD;&#xa9;&#xA9;</a>"
+      , "<a>\r</a>", "<a>a\rb\r\nc&amp;\r</a>", "<a>&#38;#38;</a>"
+      , "<!DOCTYPE a [<!ENTITY t 'T'><!ENTITY e ''>]><a>a&amp;&t;&#65;&e;\r\nb&t;</a>"
+      , "<!DOCTYPE a [<!ENTITY amp '&#38;#38;'><!ENTITY lt '&#38;#60;'>]><a>&amp;&lt;</a>" ]
+  , testCase "raw text accessors" $ do
+      let Right d = C.parse "<!DOCTYPE r [<!ENTITY t 'T'>]><r>a&amp;b&t;\r\nc<i>&#65;</i></r>"
+          r = C.root d
+      map C.kind (C.children r) @?= [C.TextNode, C.ElementNode]
+      map C.text (C.children r) @?= ["a&bT\nc", ""]
+      C.textContent r @?= "a&bT\ncA"
+  , testCase "expansion limit applies to unexpanded references" $ do
+      let doc = "<!DOCTYPE a [<!ENTITY t '0123456789'>]><a>&t;&t;&t;</a>"
+      assertBool "should fail" (isLeft (C.parseWith defaultParseOptions { optEntityExpansionLimit = 25 } doc))
+      assertBool "should pass" (not (isLeft (C.parseWith defaultParseOptions { optEntityExpansionLimit = 30 } doc)))
   , testCase "accessors" $ do
       let Right d = C.parse "<r><i k='v'>one</i><i>two</i><j/>tail</r>"
           r = C.root d
