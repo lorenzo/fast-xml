@@ -29,7 +29,11 @@ main :: IO ()
 main = do
     conf <- conformanceTests
     fuzz <- fuzzTests
-    defaultMain $
+    -- A hang fails its test after a minute (unless --timeout says otherwise)
+    -- instead of stopping the run. A loop that never allocates can only be
+    -- interrupted in the check-bounds build, which adds yield points (see
+    -- the flag in fast-xml.cabal).
+    defaultMain . adjustOption defaultTimeout $
         testGroup
             "fast-xml"
             [ basics
@@ -49,6 +53,10 @@ main = do
             , conf
             , fuzz
             ]
+
+defaultTimeout :: Timeout -> Timeout
+defaultTimeout NoTimeout = mkTimeout 60_000_000
+defaultTimeout t = t
 
 -- | UTF-8 encode (OverloadedStrings ByteString literals truncate to Latin-1).
 u :: String -> B.ByteString

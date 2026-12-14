@@ -27,6 +27,7 @@ import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
 import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
 import System.FilePath ((</>))
+import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.HUnit
 
@@ -76,9 +77,16 @@ withGuard n act = do
 -- | Parse the bytes as an input that ends right at the guard page, with all
 -- three front ends, and check that the two DOMs agree. Everything is forced
 -- before the buffer goes away, and nothing that could point into it is
--- returned. The label names the input in failure messages.
+-- returned. The label names the input in failure messages. An input that
+-- takes more than ten seconds fails as a probable loop (see the timeout in
+-- Main for when a loop can be interrupted).
 parseAtGuard :: Ptr Word8 -> String -> B.ByteString -> IO ()
-parseAtGuard guard label bs = do
+parseAtGuard guard label bs =
+  timeout 10_000_000 (checkAtGuard guard label bs)
+    >>= maybe (assertFailure (label ++ ": did not finish in 10 seconds (a loop?)")) pure
+
+checkAtGuard :: Ptr Word8 -> String -> B.ByteString -> IO ()
+checkAtGuard guard label bs = do
   let n = B.length bs
       dst = guard `plusPtr` negate n
   BU.unsafeUseAsCString bs \src -> copyBytes dst (castPtr src) n

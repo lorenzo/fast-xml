@@ -157,12 +157,11 @@ import Text.XML.Fast.Types qualified as DOM
 --   TagComment       off, len
 --   TagPI            targetOff, targetLen, dataOff, dataLen
 --
--- A string offset >= 0 is a position in the input. One < 0 is a position in
--- the side buffer, which holds strings that are not slices of the input
--- (decoded text, names from entity replacement text): position 0 is stored
--- as -1, position 1 as -2, and so on ('sideOffset', 'sidePosition'). In the
--- parent slot and in the builder's open-text slot, -1 is instead a "none"
--- marker.
+-- A string offset ('StrRef') >= 0 is a position in the input. One < 0 is a
+-- position in the side buffer, which holds strings that are not slices of
+-- the input (decoded text, names from entity replacement text): position 0
+-- is stored as -1, position 1 as -2, and so on. In the parent slot and in
+-- the builder's open-text slot, -1 is instead a "none" marker.
 
 pattern TagElement, TagText, TagCData, TagComment, TagPI, TagDeferredText :: Int
 pattern TagElement = 0
@@ -172,15 +171,46 @@ pattern TagComment = 3
 pattern TagPI = 4
 pattern TagDeferredText = 5
 
--- | The stored (negative) offset of side buffer position @pos@.
-sideOffset :: Int -> Int
-sideOffset pos = negate pos - 1
-{-# INLINE sideOffset #-}
+{- | Where a string is, as stored in a record slot: an offset into the
+input, or a position in the side buffer (stored negated, see above). A
+newtype, so that it cannot be mixed up with the positions and lengths
+around it: an offset or position is only ever turned into one, or read
+back, through the functions below.
+-}
+newtype StrRef = StrRef Int
 
--- | The side buffer position of a stored negative offset.
-sidePosition :: Int -> Int
-sidePosition off = negate off - 1
+-- | A string at offset @off@ of the input.
+inputRef :: Int -> StrRef
+inputRef = StrRef
+{-# INLINE inputRef #-}
+
+-- | A string at position @pos@ of the side buffer.
+sideRef :: Int -> StrRef
+sideRef pos = StrRef (negate pos - 1)
+{-# INLINE sideRef #-}
+
+-- | Whether the string is in the side buffer (else in the input).
+inSide :: StrRef -> Bool
+inSide (StrRef off) = off < 0
+{-# INLINE inSide #-}
+
+-- | The input offset of a string in the input.
+inputOffsetOf :: StrRef -> Int
+inputOffsetOf (StrRef off) = off
+{-# INLINE inputOffsetOf #-}
+
+-- | The side buffer position of a string in the side buffer.
+sidePosition :: StrRef -> Int
+sidePosition (StrRef off) = negate off - 1
 {-# INLINE sidePosition #-}
+
+readRef :: MutablePrimArray s Int -> Int -> ST s StrRef
+readRef arr i = StrRef <$> readPrimArray arr i
+{-# INLINE readRef #-}
+
+writeRef :: MutablePrimArray s Int -> Int -> StrRef -> ST s ()
+writeRef arr i (StrRef off) = writePrimArray arr i off
+{-# INLINE writeRef #-}
 
 -- | The index of attribute @k@ of the element record at @i@.
 attrIndex :: Int -> Int -> Int
@@ -271,21 +301,21 @@ the error message.
 -}
 endName :: Builder s -> Int -> STParser s ()
 endName b i = do
-    (off, len) <- liftST do
+    (ref, len) <- liftST do
         arr <- readMutVar (bNodes b)
-        (,) <$> readPrimArray arr (i + 1) <*> readPrimArray arr (i + 2)
-    -- a non-negative offset lies within the input: 'strRef' only stores one
-    -- after checking that (a check here would cost an allocation per end tag)
-    if off < 0
-        then slow off len
+        (,) <$> readRef arr (i + 1) <*> readPrimArray arr (i + 2)
+    -- a string in the input lies within it: 'strRef' only stores one after
+    -- checking that (a check here would cost an allocation per end tag)
+    if inSide ref
+        then slow ref len
         else do
-            let !(I# a) = bBase b + off
+            let !(I# a) = bBase b + inputOffsetOf ref
                 !(I# l) = len
             ok <- matchEndName (int2Addr# a) l
-            if ok then endTagTail else slow off len
+            if ok then endTagTail else slow ref len
   where
-    slow off len = do
-        n <- liftST (stored b off len)
+    slow ref len = do
+        n <- liftST (stored b ref len)
         endTag n
 {-# INLINE endName #-}
 
@@ -497,16 +527,16 @@ reserve b k = do
 {- | The offset of a string: its position in the input if it is a slice of
 it, otherwise a copy in the side buffer.
 -}
-strRef :: Builder s -> B.ByteString -> ST s Int
+strRef :: Builder s -> B.ByteString -> ST s StrRef
 strRef b bs@(BI.BS fp len)
-    | len == 0 = pure 0
-    | p >= bBase b && p + len <= bBase b + B.length (bInput b) = pure (p - bBase b)
+    | len == 0 = pure (inputRef 0)
+    | p >= bBase b && p + len <= bBase b + B.length (bInput b) = pure (inputRef (p - bBase b))
     | otherwise = do
         used <- readPrimArray (bState b) sideUsedSlot
         side <- ensureSide b (used + len)
         copyIn side used bs
         writePrimArray (bState b) sideUsedSlot (used + len)
-        pure (sideOffset used)
+        pure (sideRef used)
   where
     p = unsafeForeignPtrToPtr fp `minusPtr` nullPtr
 
@@ -544,16 +574,16 @@ sideRun b k = do
             _ <- ensureSide b (used + k)
             (arr, i) <- reserve b 3
             writePrimArray arr i TagText
-            writePrimArray arr (i + 1) (sideOffset used)
+            writeRef arr (i + 1) (sideRef used)
             writePrimArray arr (i + 2) k
             writePrimArray (bState b) openTextSlot i
             writePrimArray (bState b) sideUsedSlot (used + k)
             pure used
         else do
             arr <- readMutVar (bNodes b)
-            off <- readPrimArray arr (prev + 1)
+            ref <- readRef arr (prev + 1)
             len <- readPrimArray arr (prev + 2)
-            if off < 0 && sidePosition off + len == used
+            if inSide ref && sidePosition ref + len == used
                 then do
                     _ <- ensureSide b (used + k)
                     writePrimArray arr (prev + 2) (len + k)
@@ -561,10 +591,10 @@ sideRun b k = do
                     pure used
                 else do
                     side <- ensureSide b (used + len + k)
-                    if off >= 0
-                        then copyIn side used (BU.unsafeTake len (BU.unsafeDrop off (bInput b)))
-                        else copyMutableByteArray side used side (sidePosition off) len
-                    writePrimArray arr (prev + 1) (sideOffset used)
+                    if inSide ref
+                        then copyMutableByteArray side used side (sidePosition ref) len
+                        else copyIn side used (BU.unsafeTake len (BU.unsafeDrop (inputOffsetOf ref) (bInput b)))
+                    writeRef arr (prev + 1) (sideRef used)
                     writePrimArray arr (prev + 2) (len + k)
                     writePrimArray (bState b) sideUsedSlot (used + len + k)
                     pure (used + len)
@@ -583,7 +613,7 @@ textBS b t@(BI.BS fp len)
             then do
                 (arr, i) <- reserve b 3
                 writePrimArray arr i TagText
-                writePrimArray arr (i + 1) p
+                writeRef arr (i + 1) (inputRef p)
                 writePrimArray arr (i + 2) len
                 writePrimArray (bState b) openTextSlot i
             else do
@@ -621,7 +651,7 @@ emitDeferredText b off len
     | otherwise = do
         (arr, i) <- reserve b 3
         writePrimArray arr i TagDeferredText
-        writePrimArray arr (i + 1) off
+        writeRef arr (i + 1) (inputRef off)
         writePrimArray arr (i + 2) len
         writePrimArray (bState b) openTextSlot i
 {-# INLINE emitDeferredText #-}
@@ -636,14 +666,15 @@ materialize b ents = do
         arr <- readMutVar (bNodes b)
         tag <- readPrimArray arr prev
         when (tag == TagDeferredText) do
-            off <- readPrimArray arr (prev + 1)
+            -- deferred text is always a slice of the input
+            ref <- readRef arr (prev + 1)
             len <- readPrimArray arr (prev + 2)
             let simple = M.mapMaybe (\case InternalEntity t True -> Just t; _ -> Nothing) ents
-                t = decodeRaw simple (BU.unsafeTake len (BU.unsafeDrop off (bInput b)))
+                t = decodeRaw simple (BU.unsafeTake len (BU.unsafeDrop (inputOffsetOf ref) (bInput b)))
             o <- strRef b t
             arr' <- readMutVar (bNodes b)
             writePrimArray arr' prev TagText
-            writePrimArray arr' (prev + 1) o
+            writeRef arr' (prev + 1) o
             writePrimArray arr' (prev + 2) (B.length t)
 
 -- | Close the open text record, if any: the next character data starts a new one.
@@ -656,7 +687,7 @@ emitString b tag s = do
     off <- strRef b s
     (arr, i) <- reserve b 3
     writePrimArray arr i tag
-    writePrimArray arr (i + 1) off
+    writeRef arr (i + 1) off
     writePrimArray arr (i + 2) (B.length s)
     noText b
 
@@ -666,9 +697,9 @@ emitPI b (DOM.Instruction t d) = do
     o2 <- strRef b d
     (arr, i) <- reserve b 5
     writePrimArray arr i TagPI
-    writePrimArray arr (i + 1) o1
+    writeRef arr (i + 1) o1
     writePrimArray arr (i + 2) (B.length t)
-    writePrimArray arr (i + 3) o2
+    writeRef arr (i + 3) o2
     writePrimArray arr (i + 4) (B.length d)
     noText b
 
@@ -678,7 +709,7 @@ openElement b n as parent = do
     let k = length as
     (arr0, i) <- reserve b (5 + 4 * k)
     writePrimArray arr0 i TagElement
-    writePrimArray arr0 (i + 1) no
+    writeRef arr0 (i + 1) no
     writePrimArray arr0 (i + 2) (B.length n)
     writePrimArray arr0 (i + 3) k
     writePrimArray arr0 (i + 4) parent
@@ -687,9 +718,9 @@ openElement b n as parent = do
             ao <- strRef b an
             vo <- strRef b av
             arr <- readMutVar (bNodes b)
-            writePrimArray arr j ao
+            writeRef arr j ao
             writePrimArray arr (j + 1) (B.length an)
-            writePrimArray arr (j + 2) vo
+            writeRef arr (j + 2) vo
             writePrimArray arr (j + 3) (B.length av)
             go (j + 4) rest
     go (i + 5) as
@@ -705,9 +736,9 @@ addAttr b i an av = do
     ao <- strRef b an
     vo <- strRef b av
     (arr, j) <- reserve b 4
-    writePrimArray arr j ao
+    writeRef arr j ao
     writePrimArray arr (j + 1) (B.length an)
-    writePrimArray arr (j + 2) vo
+    writeRef arr (j + 2) vo
     writePrimArray arr (j + 3) (B.length av)
     k <- readPrimArray arr (i + 3)
     writePrimArray arr (i + 3) (k + 1)
@@ -721,7 +752,7 @@ checkAttrs b i = do
     r <- liftST do
         arr <- readMutVar (bNodes b)
         count <- readPrimArray arr (i + 3)
-        let nameAt a = (,) <$> readPrimArray arr (attrIndex i a) <*> readPrimArray arr (attrIndex i a + 1)
+        let nameAt a = (,) <$> readRef arr (attrIndex i a) <*> readPrimArray arr (attrIndex i a + 1)
             -- compare every pair, without building any strings
             quadratic a
                 | a >= count - 1 = pure Nothing
@@ -746,16 +777,16 @@ checkAttrs b i = do
         Just d -> failAt ("duplicate attribute '" ++ BC.unpack d ++ "'")
 
 -- | Byte @j@ of a stored string.
-byteAt :: Builder s -> Int -> Int -> ST s Word8
-byteAt b off j
-    | off >= 0 = pure (BU.unsafeIndex (bInput b) (off + j))
-    | otherwise = do
+byteAt :: Builder s -> StrRef -> Int -> ST s Word8
+byteAt b ref j
+    | inSide ref = do
         side <- readMutVar (bSide b)
-        readByteArray side (sidePosition off + j)
+        readByteArray side (sidePosition ref + j)
+    | otherwise = pure (BU.unsafeIndex (bInput b) (inputOffsetOf ref + j))
 {-# INLINE byteAt #-}
 
 -- | Whether two stored strings of length @len@ are equal.
-sameBytes :: Builder s -> Int -> Int -> Int -> ST s Bool
+sameBytes :: Builder s -> StrRef -> StrRef -> Int -> ST s Bool
 sameBytes b o1 o2 len = go 0
   where
     go j
@@ -768,13 +799,13 @@ sameBytes b o1 o2 len = go 0
 {- | A stored string as a 'B.ByteString' (a copy if it is in the side
 buffer, which can still move).
 -}
-stored :: Builder s -> Int -> Int -> ST s B.ByteString
-stored b off len
-    | off >= 0 = pure (BU.unsafeTake len (BU.unsafeDrop off (bInput b)))
+stored :: Builder s -> StrRef -> Int -> ST s B.ByteString
+stored b ref len
+    | not (inSide ref) = pure (BU.unsafeTake len (BU.unsafeDrop (inputOffsetOf ref) (bInput b)))
     | otherwise = do
         side <- readMutVar (bSide b)
         unsafeIOToST $ BI.create len \ptr ->
-            unsafeSTToIO (copyMutableByteArrayToPtr ptr side (sidePosition off) len)
+            unsafeSTToIO (copyMutableByteArrayToPtr ptr side (sidePosition ref) len)
 
 -- | Close element @i@: slot 4 changes from its parent to the end of its subtree.
 closeElement :: Builder s -> Int -> ST s ()
@@ -830,11 +861,16 @@ at :: Document -> Int -> Int
 at d = indexPrimArray (cdNodes d)
 {-# INLINE at #-}
 
--- | A stored string, from its offset and length.
-str :: Document -> Int -> Int -> B.ByteString
-str d off len
-    | off >= 0 = BU.unsafeTake len (BU.unsafeDrop off (cdInput d))
-    | otherwise = BU.unsafeTake len (BU.unsafeDrop (sidePosition off) (cdSide d))
+-- | The string reference in slot @i@.
+refAt :: Document -> Int -> StrRef
+refAt d i = StrRef (at d i)
+{-# INLINE refAt #-}
+
+-- | A stored string, from its reference and length.
+str :: Document -> StrRef -> Int -> B.ByteString
+str d ref len
+    | inSide ref = BU.unsafeTake len (BU.unsafeDrop (sidePosition ref) (cdSide d))
+    | otherwise = BU.unsafeTake len (BU.unsafeDrop (inputOffsetOf ref) (cdInput d))
 {-# INLINE str #-}
 
 kind :: Node -> NodeKind
@@ -855,7 +891,7 @@ entity replacement text: see "Text.XML.Fast#memory".
 -}
 name :: Node -> B.ByteString
 name (Node d i)
-    | t == TagElement || t == TagPI = str d (at d (i + 1)) (at d (i + 2))
+    | t == TagElement || t == TagPI = str d (refAt d (i + 1)) (at d (i + 2))
     | otherwise = B.empty
   where
     t = at d i
@@ -870,7 +906,7 @@ to entities containing markup, say). See "Text.XML.Fast#memory".
 text :: Node -> B.ByteString
 text (Node d i)
     | t == TagElement = B.empty
-    | t == TagPI = str d (at d (i + 3)) (at d (i + 4))
+    | t == TagPI = str d (refAt d (i + 3)) (at d (i + 4))
     | otherwise = textAt d i
   where
     t = at d i
@@ -890,7 +926,7 @@ textAt d j
     | at d j == TagDeferredText = decodeRaw (cdEntities d) s
     | otherwise = s
   where
-    s = str d (at d (j + 1)) (at d (j + 2))
+    s = str d (refAt d (j + 1)) (at d (j + 2))
 
 {- | The attributes of an element, in document order. Names and values are
 slices of the input, or of a buffer of values decoded while parsing: see
@@ -900,7 +936,7 @@ attributes :: Node -> [Attribute]
 attributes (Node d i)
     | at d i /= TagElement = []
     | otherwise =
-        [ Attribute (str d (at d j) (at d (j + 1))) (str d (at d (j + 2)) (at d (j + 3)))
+        [ Attribute (str d (refAt d j) (at d (j + 1))) (str d (refAt d (j + 2)) (at d (j + 3)))
         | k <- [0 .. at d (i + 3) - 1]
         , let j = attrIndex i k
         ]
@@ -916,8 +952,8 @@ attr n (Node d i)
         | k >= count = Nothing
         | otherwise =
             let j = attrIndex i k
-             in if at d (j + 1) == B.length n && str d (at d j) (at d (j + 1)) == n
-                    then Just (str d (at d (j + 2)) (at d (j + 3)))
+             in if at d (j + 1) == B.length n && str d (refAt d j) (at d (j + 1)) == n
+                    then Just (str d (refAt d (j + 2)) (at d (j + 3)))
                     else go (k + 1)
 
 -- | The index of the first child of the element record at @i@.
@@ -1020,10 +1056,10 @@ textContent nd@(Node d i)
         go !j !o
             | j >= end = pure (o, True)
             | t == TagDeferredText = do
-                n <- decodeInto (str d (at d (j + 1)) (at d (j + 2))) (dst `plusPtr` o)
+                n <- decodeInto (str d (refAt d (j + 1)) (at d (j + 2))) (dst `plusPtr` o)
                 if n < 0 then pure (o, False) else go (j + 3) (o + n)
             | isText t = do
-                let s' = str d (at d (j + 1)) (at d (j + 2))
+                let s' = str d (refAt d (j + 1)) (at d (j + 2))
                 BU.unsafeUseAsCStringLen s' \(p, l) -> copyBytes (dst `plusPtr` o) (castPtr p) l
                 go (j + 3) (o + B.length s')
             | t == TagElement = go (firstChild d j) o

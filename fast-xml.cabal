@@ -32,9 +32,11 @@ tested-with:        GHC == 9.14.1
 
 flag check-bounds
   description:
-    Compile the library with bounds checks on array primitives
-    (-fcheck-prim-bounds). For testing: an out-of-bounds array access then
-    stops the program instead of reading or writing the wrong memory.
+    A build of the library for testing. Bounds checks on array primitives
+    (-fcheck-prim-bounds): an out-of-bounds array access stops the program
+    instead of reading or writing the wrong memory. Yield points in every
+    loop (-fno-omit-yields): a loop that never allocates can still be
+    interrupted, so the test suite's timeout turns a hang into a failure.
   default:     False
   manual:      True
 
@@ -84,7 +86,7 @@ library
     , template-haskell >= 2.20 && < 2.26
     , text             >= 2.0 && < 2.2
   if flag(check-bounds)
-    ghc-options:    -fcheck-prim-bounds
+    ghc-options:    -fcheck-prim-bounds -fno-omit-yields
 
 test-suite fast-xml-test
   import:           shared

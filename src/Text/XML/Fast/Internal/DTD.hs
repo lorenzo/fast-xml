@@ -35,10 +35,10 @@ doctypeDecl standalone env0 = do
         if c == 0x5B
             then do
                 skipBytes 1
-                (raw, st) <- withByteString (intSubset (DtdState env0 True False [] [])) (\st raw -> pure (raw, st))
+                (raw, st) <- withByteString (intSubset (DtdState (declsOf env0) True False [] [])) (\st raw -> pure (raw, st))
                 expect $(char ']') "']' at end of internal subset"
                 skipSpaces
-                pure (Just raw, (dtdEnv st){envLaxUndeclared = dtdSawPERef st})
+                pure (Just raw, (withDecls (dtdDecls st) env0){envLaxUndeclared = dtdSawPERef st})
             else pure (Nothing, env0)
     expect $(char '>') "'>' at end of document type declaration"
     let lax = not standalone && (envLaxUndeclared env1 || ext /= Nothing)
@@ -48,12 +48,28 @@ doctypeDecl standalone env0 = do
                 else env0
     pure (Doctype n ext subset, env2)
 
+{- | The declaration tables of an 'Env': all that the internal subset
+changes. Kept apart from the rest of the environment so that the DTD code
+cannot replace the state of entity expansion along with the declarations
+(see 'withDeclarations').
+-}
+data Decls = Decls
+    { declEntities :: M.Map B.ByteString Entity
+    , declParams :: M.Map B.ByteString Entity
+    , declAttLists :: M.Map B.ByteString [AttDef]
+    }
+
+declsOf :: Env -> Decls
+declsOf env = Decls (envEntities env) (envParams env) (envAttLists env)
+
+-- | The environment with these declarations, and everything else from it.
+withDecls :: Decls -> Env -> Env
+withDecls d env = env{envEntities = declEntities d, envParams = declParams d, envAttLists = declAttLists d}
+
 -- | Accumulated state while processing the internal subset.
 data DtdState = DtdState
-    { dtdEnv :: Env
-    {- ^ the declarations read so far, in the tables of an 'Env' (its
-    expansion state is not used: see 'withDeclarations')
-    -}
+    { dtdDecls :: Decls
+    -- ^ the declarations read so far
     , dtdProcess :: Bool
     {- ^ becomes False after a reference to a parameter entity that was not
     read; later entity and attribute-list declarations are then ignored
@@ -81,7 +97,7 @@ intSubset st = do
             n <- name
             expect $(char ';') "';' after parameter entity reference"
             st <- pure st{dtdSawPERef = True}
-            case M.lookup n (envParams (dtdEnv st)) of
+            case M.lookup n (declParams (dtdDecls st)) of
                 Just (InternalEntity t _) | dtdProcess st -> do
                     -- '%' keeps parameter and general entities apart in the
                     -- recursion check: their names are separate
@@ -94,13 +110,13 @@ intSubset st = do
             intSubset st'
 
 {- | Run a parser with the declarations read so far. Only the declaration
-tables come from the 'DtdState': the state of entity expansion (which
-entities are being expanded, whether the input is replacement text) is
-the current one, so that a parameter entity cannot recurse unnoticed.
+tables change: the state of entity expansion (which entities are being
+expanded, whether the input is replacement text) stays the current one,
+so that a parameter entity cannot recurse unnoticed. 'DtdState' holds
+'Decls', not an 'Env', so there is no other environment to switch to.
 -}
 withDeclarations :: DtdState -> P a -> P a
-withDeclarations st p =
-    local (\cur -> (dtdEnv st){envActive = envActive cur, envInEntity = envInEntity cur}) p
+withDeclarations st p = local (withDecls (dtdDecls st)) p
 
 markupDecl :: DtdState -> P DtdState
 markupDecl st =
@@ -182,15 +198,15 @@ entityDecl st = do
     if not (dtdProcess st)
         then pure withNotation
         else do
-            let env = dtdEnv st
+            let d = dtdDecls st
                 -- the first declaration of an entity is binding
                 ins = M.insertWith (\_ old -> old) n ent
             pure
                 withNotation
-                    { dtdEnv =
+                    { dtdDecls =
                         if isPE
-                            then env{envParams = ins (envParams env)}
-                            else env{envEntities = ins (envEntities env)}
+                            then d{declParams = ins (declParams d)}
+                            else d{declEntities = ins (declEntities d)}
                     }
 
 {- | A quoted entity value: character references are expanded, general entity
@@ -252,12 +268,12 @@ attlistDecl st = do
     if not (dtdProcess st)
         then pure withNotations
         else do
-            let env = dtdEnv st
-                existing = M.findWithDefault [] ename (envAttLists env)
+            let d = dtdDecls st
+                existing = M.findWithDefault [] ename (declAttLists d)
                 -- the first declaration of an attribute is binding
                 new = [d | d <- defs, adName d `notElem` map adName existing]
                 merged = existing ++ dedupe new
-            pure withNotations{dtdEnv = env{envAttLists = M.insert ename merged (envAttLists env)}}
+            pure withNotations{dtdDecls = d{declAttLists = M.insert ename merged (declAttLists d)}}
   where
     dedupe [] = []
     dedupe (d : ds) = d : dedupe (filter ((/= adName d) . adName) ds)
@@ -391,11 +407,13 @@ an empty result.
 -}
 subsetNames :: B.ByteString -> Either String ([B.ByteString], [B.ByteString])
 subsetNames raw =
-    case runParser (intSubset (DtdState (initialEnv defaultParseOptions) True False [] [])) (initialEnv defaultParseOptions) 0 raw of
+    case runParser (intSubset (DtdState (declsOf env0) True False [] [])) env0 0 raw of
         OK st _ _ ->
             Right
-                ( M.keys (envEntities (dtdEnv st)) ++ M.keys (envParams (dtdEnv st)) ++ dtdNotations st
+                ( M.keys (declEntities (dtdDecls st)) ++ M.keys (declParams (dtdDecls st)) ++ dtdNotations st
                 , dtdTargets st
                 )
         Err (PErr _ msg) -> Left msg
         Fail -> Left "malformed internal subset"
+  where
+    env0 = initialEnv defaultParseOptions
