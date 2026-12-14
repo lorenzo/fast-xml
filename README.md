@@ -211,10 +211,10 @@ differences under about 5% are noise.
 
 | input | fast-xml compact | xeno DOM |
 |---|---|---|
-| small, 4 KB | **4.77 µs** | 7.06 µs |
-| records, 8.7 MB | **8.71 ms** | 15.2 ms |
-| prose, 5 MB (entities, CDATA, comments) | **5.01 ms** | 5.13 ms |
-| deep, 5000 levels | **220 µs** | 345 µs |
+| small, 4 KB | **5.01 µs** | 6.87 µs |
+| records, 8.7 MB | **8.56 ms** | 14.9 ms |
+| prose, 5 MB (entities, CDATA, comments) | 5.78 ms | **5.36 ms** |
+| deep, 5000 levels | **247 µs** | 433 µs |
 
 **Parse, then visit every element and attribute** (with `childElements`
 for the compact DOM, which like xeno's and hexml's `children` lists
@@ -222,23 +222,22 @@ elements only). fast-xml's ordinary DOM is forced completely instead:
 
 | input | fast-xml DOM | fast-xml compact | xeno DOM | hexml |
 |---|---|---|---|---|
-| small, 4 KB | **5.49 µs** | 6.18 µs | 9.42 µs | 7.38 µs |
-| records, 8.7 MB | 20.1 ms | **11.2 ms** | 17.8 ms | 13.6 ms |
-| prose, 5 MB | 13.6 ms | 6.02 ms | 7.60 ms | **5.85 ms** |
-| deep, 5000 levels | **365 µs** | 366 µs | 559 µs | 550 µs |
+| small, 4 KB | **6.00 µs** | 6.09 µs | 8.70 µs | 7.07 µs |
+| records, 8.7 MB | 19.8 ms | **10.9 ms** | 18.8 ms | 13.0 ms |
+| prose, 5 MB | 13.1 ms | **5.88 ms** | 6.86 ms | 6.19 ms |
+| deep, 5000 levels | 501 µs | **398 µs** | 604 µs | 549 µs |
 
 **Event parsers:**
 
 | input | fast-xml SAX (count elements) | xeno SAX (`validate`) |
 |---|---|---|
-| small, 4 KB | 5.43 µs | **3.49 µs** |
-| records, 8.7 MB | 10.6 ms | **5.40 ms** |
-| prose, 5 MB | 5.74 ms | **1.74 ms** |
-| deep, 5000 levels | 329 µs | **107 µs** |
+| small, 4 KB | 4.99 µs | **2.84 µs** |
+| records, 8.7 MB | 9.38 ms | **5.43 ms** |
+| prose, 5 MB | 6.49 ms | **1.71 ms** |
+| deep, 5000 levels | 374 µs | **111 µs** |
 
-The complete parser `xml-conduit` took 117 µs, 402 ms, 378 ms and 9.88 ms
-on the same four inputs in a run just before, so it is left out of the
-tables. `xml` was slower
+The complete parser `xml-conduit` took 145 µs, 446 ms, 414 ms and 15.2 ms
+on the same four inputs in the same run, so it is left out of the tables. `xml` was slower
 still in an earlier run, at over 120 s on prose.
 
 **Not equal work.** xeno and hexml do not decode entity or character
