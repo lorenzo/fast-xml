@@ -9,7 +9,8 @@
 -- Nodes are lightweight cursors ('Node'); strings are produced on access as
 -- zero-copy slices. The parser performs exactly the same well-formedness
 -- checks and entity processing as "Text.XML.Fast.Parser", and 'toElement'
--- converts to the ordinary DOM.
+-- converts to the ordinary DOM. 'textT' and 'textContentT' return 'T.Text'
+-- without validating the UTF-8 again.
 --
 -- @
 -- import qualified Text.XML.Fast.Compact as C
@@ -42,6 +43,7 @@ module Text.XML.Fast.Compact
   , isElement
   , name
   , text
+  , textT
   , attributes
   , attr
     -- * Navigation
@@ -52,6 +54,7 @@ module Text.XML.Fast.Compact
   , descendants
   , descendantsNamed
   , textContent
+  , textContentT
     -- * Conversion
   , toElement
   , toNode
@@ -82,6 +85,8 @@ import FlatParse.Stateful
 
 import Text.XML.Fast.Internal.Encoding (toUtf8)
 import Text.XML.Fast.Internal.Prim (matchEndName)
+import Text.XML.Fast.Internal.Text (utf8Text)
+import qualified Data.Text as T
 import Text.XML.Fast.Internal.Lexer hiding (name, prolog)
 import qualified Text.XML.Fast.Internal.Lexer as L
 import Text.XML.Fast.Types hiding (Document (..), Node (..))
@@ -724,6 +729,14 @@ text (Node d i)
   | otherwise = textAt d i
   where t = at d i
 
+-- | 'text' as 'T.Text'. The input was validated as UTF-8 when it was
+-- parsed, so this does not validate again. The result shares memory with
+-- the document (it keeps the input buffer alive) unless the input buffer
+-- was not allocated by GHC, in which case it is a copy; use 'T.copy' to
+-- keep a small string without the document.
+textT :: Node -> T.Text
+textT = utf8Text . text
+
 -- | The string of a text, raw text, CDATA or comment record.
 textAt :: Document -> Int -> B.ByteString
 textAt d j
@@ -968,6 +981,10 @@ textContent nd@(Node d i)
       | t == tElement = pieces (j + 5 + 4 * at d (j + 3))
       | otherwise = pieces (next d j)
       where t = at d j
+
+-- | 'textContent' as 'T.Text', without validating it again (see 'textT').
+textContentT :: Node -> T.Text
+textContentT = utf8Text . textContent
 
 -- | Convert to the ordinary DOM. Only valid for element nodes.
 toElement :: Node -> Element

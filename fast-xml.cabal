@@ -61,6 +61,7 @@ library
     Text.XML.Fast.Internal.Prim
     Text.XML.Fast.Internal.Lexer
     Text.XML.Fast.Internal.Encoding
+    Text.XML.Fast.Internal.Text
   build-depends:
       base             >= 4.18 && < 5
     , bytestring       >= 0.11.2 && < 0.13

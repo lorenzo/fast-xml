@@ -2,6 +2,9 @@ module Main (main) where
 
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
+import qualified Data.ByteString.Unsafe as BU
+import Foreign.Marshal.Alloc (mallocBytes)
+import Foreign.Marshal.Utils (copyBytes)
 import Data.Either (isLeft)
 import Data.List (isInfixOf)
 import qualified Data.Text as T
@@ -314,6 +317,24 @@ compact = testGroup "compact DOM"
       map C.kind (C.children r) @?= [C.TextNode, C.ElementNode]
       map C.text (C.children r) @?= ["a&bT\nc", ""]
       C.textContent r @?= "a&bT\ncA"
+  , testCase "Text accessors" $ do
+      let check input = do
+            let Right d = C.parse input
+                r = C.root d
+                nodes = r : concatMap (\n -> n : C.children n) (C.children r)
+            map C.textT nodes @?= map (TE.decodeUtf8 . C.text) nodes
+            map C.textContentT nodes @?= map (TE.decodeUtf8 . C.textContent) nodes
+            T.unpack (C.textContentT r) @?= T.unpack (TE.decodeUtf8 (C.textContent r))
+          doc = "<!DOCTYPE r [<!ENTITY t '\195\169'>]><r>a&amp;b&t;\r\nc<i>&#x1F600;\226\130\172</i>tail<![CDATA[x]]><!--k--><?p d?></r>"
+      -- a GHC-allocated buffer: the Text shares it
+      check (B.copy doc)
+      -- a buffer outside the GHC heap: the Text is a copy
+      check =<< BU.unsafePackMallocCStringLen =<< BU.unsafeUseAsCStringLen doc (\(p, n) -> do
+        q <- mallocBytes n
+        copyBytes q p n
+        pure (q, n))
+      let Right d = C.parse (B.copy doc)
+      C.textContentT (C.root d) @?= T.pack "a&b\233\nc\128512\8364tailx"
   , testCase "expansion limit applies to unexpanded references" $ do
       let doc = "<!DOCTYPE a [<!ENTITY t '0123456789'>]><a>&t;&t;&t;</a>"
       assertBool "should fail" (isLeft (C.parseWith defaultParseOptions { optEntityExpansionLimit = 25 } doc))

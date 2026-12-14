@@ -12,6 +12,7 @@ import Control.Monad (filterM)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
 import Data.Maybe (fromMaybe)
+import qualified Data.Text.Encoding as TE
 import System.Directory (doesDirectoryExist, doesFileExist)
 import System.FilePath (splitDirectories, takeDirectory, (</>))
 import Test.Tasty
@@ -91,7 +92,9 @@ run c = testCase (cId c) do
           else Right d
   -- the compact DOM must agree with the regular one on every input
   case (parse input, C.parse input) of
-    (Right d, Right cd) | C.toDocument cd /= d -> assertFailure "compact DOM differs from DOM"
+    (Right d, Right cd)
+      | C.toDocument cd /= d -> assertFailure "compact DOM differs from DOM"
+      | not (all textAgrees (allNodes (C.root cd))) -> assertFailure "compact DOM Text accessors differ"
     (Right _, Left e) -> assertFailure ("compact DOM rejected: " ++ renderError e)
     (Left _, Right _) -> assertFailure "compact DOM accepted a document the DOM rejected"
     _ -> pure ()
@@ -100,3 +103,13 @@ run c = testCase (cId c) do
     ("not-wf", Left _) -> pure ()
     (_, Left e) -> assertFailure ("rejected a well-formed document (" ++ cDesc c ++ "): " ++ renderError e)
     (_, Right _) -> pure ()
+
+-- | Every node of a compact tree.
+allNodes :: C.Node -> [C.Node]
+allNodes n = n : concatMap allNodes (C.children n)
+
+-- | The Text accessors agree with decoding the ByteString ones.
+textAgrees :: C.Node -> Bool
+textAgrees n =
+  C.textT n == TE.decodeUtf8 (C.text n)
+    && C.textContentT n == TE.decodeUtf8 (C.textContent n)
