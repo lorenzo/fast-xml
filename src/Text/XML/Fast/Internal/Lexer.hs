@@ -2,12 +2,14 @@
 
 {- | The parsing machinery shared by the three front ends (the DOM in
 "Text.XML.Fast.Parser", the compact DOM in "Text.XML.Fast.Compact" and the
-fold in "Text.XML.Fast.SAX"): the parser monad, lexical productions,
-references, attributes, document framing, the prolog and the DTD internal
-subset. Each front end has its own content loop, built from these pieces.
+fold in "Text.XML.Fast.SAX"): lexical productions, references,
+attributes, document framing, the prolog and the DTD internal subset. Each
+front end has its own content loop, built from these pieces. The parser
+type and entity bookkeeping are in "Text.XML.Fast.Internal.Monad", and
+re-exported from here.
 -}
 module Text.XML.Fast.Internal.Lexer (
-    -- * Parser monad
+    -- * Parser type (from "Text.XML.Fast.Internal.Monad")
     P,
     PErr (..),
     Env (..),
@@ -76,85 +78,10 @@ import Data.Word (Word8)
 import FlatParse.Stateful hiding (Parser)
 import FlatParse.Stateful qualified as FP
 
+import Text.XML.Fast.Internal.Monad
 import Text.XML.Fast.Internal.Prim
 import Text.XML.Fast.Internal.Tables
 import Text.XML.Fast.Types
-
---------------------------------------------------------------------------------
--- Parser monad
-
--- | Errors carry the flatparse position (distance from the end of the buffer).
-data PErr = PErr Int String
-
-{- | The parser type, polymorphic in flatparse's state token so the same
-lexer serves the pure front ends and the ST-based compact builder.
--}
-type P a = forall st. FP.ParserT st Env PErr a
-
-data Entity
-    = {- | replacement text; 'True' if it contains no markup or references and
-      can be inserted verbatim
-      -}
-      InternalEntity B.ByteString Bool
-    | ExternalEntity
-    | UnparsedEntity
-
-data AttDef = AttDef
-    { adName :: B.ByteString
-    , adCData :: Bool
-    , adDefault :: (Maybe B.ByteString)
-    }
-
-data Env = Env
-    { envEntities :: (M.Map B.ByteString Entity)
-    , envParams :: (M.Map B.ByteString Entity)
-    , envAttLists :: (M.Map B.ByteString [AttDef])
-    , envActive :: [B.ByteString]
-    -- ^ entities currently being expanded (recursion detection)
-    , envInEntity :: Bool
-    {- ^ the input is entity replacement text, which was normalised when it
-    was declared: a CR in it is a character reference's, and is kept. This
-    is about the buffer being read, not the content loop: an element nested
-    in replacement text is parsed by an ordinary element loop, still with
-    this set (compare the @entityBody@ argument of the content loops)
-    -}
-    , envLaxUndeclared :: Bool
-    {- ^ the DTD has declarations we did not read (an external subset or
-    parameter entity references) and the document is not standalone: a
-    reference to an undeclared entity is then not a well-formedness error
-    (§4.1, WFC: Entity Declared) and is skipped
-    -}
-    , envOpts :: ParseOptions
-    }
-
-initialEnv :: ParseOptions -> Env
-initialEnv o = Env M.empty M.empty M.empty [] False False o
-
-failAt :: String -> P a
-failAt msg = do
-    Pos p <- getPos
-    err (PErr p msg)
-{-# NOINLINE failAt #-}
-
-expect :: P () -> String -> P ()
-expect p what = p <|> failAt ("expected " ++ what)
-{-# INLINE expect #-}
-
--- | Run a parser over a whole buffer, converting errors to 'XmlError'.
-runTop :: P a -> Env -> B.ByteString -> Either XmlError a
-runTop p env bs = case runParser p env 0 bs of
-    OK a _ _ -> Right a
-    Fail -> Left (mkError bs 0 "malformed document")
-    Err (PErr pos msg) -> Left (mkError bs (B.length bs - pos) msg)
-
-mkError :: B.ByteString -> Int -> String -> XmlError
-mkError bs off msg =
-    let before = B.take off bs
-        line = BC.count '\n' before + 1
-        lastLine = snd (B.breakEnd (== 10) before)
-        -- count characters, not bytes: skip UTF-8 continuation bytes
-        col = B.length (B.filter (\w -> w .&. 0xC0 /= 0x80) lastLine) + 1
-     in XmlError off line col msg
 
 --------------------------------------------------------------------------------
 -- Lexical
@@ -454,70 +381,6 @@ predefined n = case B.length n of
         | n == "quot" -> Just "\""
     _ -> Nothing
 {-# INLINE predefined #-}
-
-{- | Look up a general entity, rejecting undeclared, external and unparsed
-entities (which cannot be referenced from content in a non-validating,
-non-fetching processor, or at all).
-
-Returns @("", True)@ for a skipped undeclared entity (see 'envLaxUndeclared').
--}
-lookupGeneral :: B.ByteString -> P (B.ByteString, Bool)
-lookupGeneral n = do
-    env <- ask
-    case M.lookup n (envEntities env) of
-        Just (InternalEntity t simple) -> pure (t, simple)
-        Nothing | envLaxUndeclared env -> pure (B.empty, True)
-        Just ExternalEntity -> failAt ("reference to external entity '" ++ BC.unpack n ++ "' (external entities are not loaded)")
-        Just UnparsedEntity -> failAt ("reference to unparsed entity '" ++ BC.unpack n ++ "'")
-        Nothing -> failAt ("undeclared entity '" ++ BC.unpack n ++ "'")
-
-{- | Run a parser over an entity's replacement text, with recursion, depth and
-expansion-size checks. The parser must consume the whole text.
--}
-withEntityText :: B.ByteString -> B.ByteString -> P a -> P a
-withEntityText ename txt p = do
-    (env', n') <- enterEntity ename txt
-    entityResult ename (runParser (p <* entityEnd) env' n' txt)
-
-{- | The checks and environment for expanding an entity: returns the
-environment and expansion counter to parse its replacement text with.
-Shared by the pure and the 'ST'-based front ends.
--}
-enterEntity :: B.ByteString -> B.ByteString -> P (Env, Int)
-enterEntity ename txt = do
-    env <- ask
-    let opts = envOpts env
-        active = envActive env
-    when (ename `elem` active) $
-        failAt ("recursive reference to entity '" ++ BC.unpack ename ++ "'")
-    when (length active >= optEntityDepthLimit opts) $
-        failAt "entity references nested too deeply"
-    n <- get
-    let n' = n + B.length txt
-    when (n' > optEntityExpansionLimit opts) $
-        failAt "entity expansion limit exceeded"
-    pure (env{envActive = ename : active, envInEntity = True}, n')
-
--- | Replacement text must be consumed completely.
-entityEnd :: FP.ParserT st Env PErr ()
-entityEnd = eof <|> failAt "unexpected content"
-
--- | Propagate the result of parsing replacement text.
-entityResult :: B.ByteString -> Result PErr a -> P a
-entityResult ename = \case
-    OK a n'' _ -> put n'' >> pure a
-    Fail -> failAt ("malformed replacement text in entity '" ++ BC.unpack ename ++ "'")
-    Err (PErr _ msg) -> failAt ("in entity '" ++ BC.unpack ename ++ "': " ++ msg)
-
--- | Count verbatim-inserted replacement text against the expansion limit.
-countExpansion :: Int -> P ()
-countExpansion k = do
-    n <- get
-    env <- ask
-    let n' = n + k
-    when (n' > optEntityExpansionLimit (envOpts env)) $ failAt "entity expansion limit exceeded"
-    put n'
-{-# INLINE countExpansion #-}
 
 --------------------------------------------------------------------------------
 -- Attributes
