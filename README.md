@@ -66,7 +66,10 @@ config doc = X.copyElement <$> X.child "config" (X.docRoot doc)
 ```
 
 With the compact DOM, copy the strings you take out of it, or convert a subtree with
-`C.toElement` and copy that. In SAX callbacks and stream events, copy in the callback.
+`C.toElement` and copy that. Its `textT` and `textContentT` return `Text` that shares the input
+too (that is why they are fast): keep one with `T.copy`. Converting a `ByteString` with
+`decodeUtf8` (or `toText`) does copy, into an unpinned buffer the garbage collector can move,
+which suits many small strings kept for long better than `B.copy`. In SAX callbacks and stream events, copy in the callback.
 With a [mapped file](#huge-files), a string you keep also keeps the file mapped. A heap
 profile showing a few huge `ARR_WORDS` or pinned buffers is the sign of a kept slice.
 
@@ -117,7 +120,8 @@ bookPrices _ = []
 * `Element` binds all children, `Elem` only the child elements: use one of the two throughout
   a match. The other patterns are `Text`, `CData`, `Comment` and `Instruction`.
 * Pattern fields are lazy. In optimised builds, patterns allocate the same as the accessors.
-* `textT` and `textContentT` return `Text` without validating the UTF-8 again.
+* `textT` and `textContentT` return `Text` without validating or copying: it shares the input
+  (see [Strings keep the input alive](#strings-keep-the-input-alive)).
 
 ## SAX
 
