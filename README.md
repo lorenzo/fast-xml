@@ -44,20 +44,13 @@ The examples assume `OverloadedStrings`, and `import qualified Data.ByteString a
 
 ## Strings keep the input alive
 
-Every interface returns names, attribute values and text as `ByteString` slices of the input
-wherever no decoding was needed. That is what makes parsing fast, but a slice holds on to its
-whole buffer: the garbage collector frees a buffer only when nothing points into any part of
-it. For the DOM, the compact DOM and SAX, that buffer is the entire input. For streams it is
-the chunk the string came from (usually 64 KB), so the cost there is smaller, but it still adds
-up over many kept strings.
+Names, attribute values and text are slices of the input, which makes parsing fast. But a
+slice keeps its whole buffer alive: the entire input (with streams, its 64 KB chunk). That is
+harmless while you use the results and drop them with the document, and a leak when you keep
+a few of them longer.
 
-* **No problem:** you parse, use the results, and drop them together with the document.
-* **A leak:** you keep a few values for longer, in a cache, a `Map` of ids or a long-lived
-  record, built from a large document. Each of them pins the entire input.
-
-A typical case: read a large catalogue once at startup, and keep a small table from it for as
-long as the program runs. The table is tiny, but without the copies every key and value in it
-would pin the whole file. Copying is cheap next to parsing:
+A typical case: a small table kept from a large file for the life of the program. Copy what
+you keep; it is cheap next to parsing:
 
 ```haskell
 import qualified Data.ByteString as B
@@ -73,17 +66,15 @@ loadPrices = SAX.foldElements (\depth n -> depth == 1 && n == "product") add M.e
       _ -> prices
 ```
 
-To keep `Text` instead, `T.decodeUtf8 sku` copies on its own, so no `B.copy` is needed. To
-keep a whole subtree, `copyElement` copies all its strings into one new buffer:
+`T.decodeUtf8` copies too, so keeping `Text` needs no `B.copy`. For a whole subtree, use
 `copyElement <$> child "settings" root`.
 
-With the compact DOM, copy the strings you take out of it, or convert a subtree with
-`C.toElement` and copy that. Its `textT` and `textContentT` return `Text` that shares the input
-too (that is why they are fast): keep one with `T.copy`. Converting a `ByteString` with
-`decodeUtf8` (or `toText`) does copy, into an unpinned buffer the garbage collector can move,
-which suits many small strings kept for long better than `B.copy`. In SAX callbacks and stream events, copy in the callback.
-With a [mapped file](#huge-files), a string you keep also keeps the file mapped. A heap
-profile showing a few huge `ARR_WORDS` or pinned buffers is the sign of a kept slice.
+* The compact DOM's `textT` and `textContentT` share the input too: keep their `Text` with
+  `T.copy`.
+* For many small strings kept long, `Text` is the better copy: unlike `B.copy`'s, its buffer is
+  unpinned, so the garbage collector can move it.
+* A string kept from a [mapped file](#huge-files) keeps the file mapped.
+* In a heap profile, a few huge `ARR_WORDS` or pinned buffers mean a kept slice.
 
 ## DOM or compact DOM?
 
