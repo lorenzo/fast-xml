@@ -237,8 +237,8 @@ normalisation. @check@ is called at a stop byte from the class mask that is
 not CR, EF or a control character; it returns the terminator length if the
 terminator starts here, or skips the byte and returns 0.
 -}
-delimited :: Word8 -> String -> (Int -> P Int) -> P B.ByteString
-delimited mask what check = go []
+delimited :: P () -> String -> (Int -> P Int) -> P B.ByteString
+delimited skipBody what check = go []
   where
     go acc = do
         chunk <- byteStringOf scan
@@ -256,7 +256,7 @@ delimited mask what check = go []
                     [] -> chunk
                     _ -> B.concat (reverse (chunk : acc))
     scan = do
-        skipUntilClass mask
+        skipBody
         c <- peekByte
         case c of
             -1 -> failAt ("unterminated " ++ what)
@@ -271,7 +271,7 @@ delimited mask what check = go []
 
 -- | After @<!--@.
 comment :: P B.ByteString
-comment = delimited cComment "comment" \_ -> do
+comment = delimited skipComment "comment" \_ -> do
     a <- peekByteAt 1
     if a == 0x2D
         then do
@@ -281,7 +281,7 @@ comment = delimited cComment "comment" \_ -> do
 
 -- | After @<![CDATA[@.
 cdataSection :: P B.ByteString
-cdataSection = delimited cCData "CDATA section" \_ -> do
+cdataSection = delimited skipCData "CDATA section" \_ -> do
     a <- peekByteAt 1
     b <- peekByteAt 2
     if a == 0x5D && b == 0x3E then pure 3 else skipBytes 1 >> pure 0
@@ -296,7 +296,7 @@ instruction = do
     if isSpaceB c
         then do
             skipSpaces
-            body <- delimited cPI "processing instruction" \_ -> do
+            body <- delimited skipPI "processing instruction" \_ -> do
                 a <- peekByteAt 1
                 if a == 0x3E then pure 2 else skipBytes 1 >> pure 0
             pure (Instruction target body)
@@ -527,7 +527,7 @@ attValue = do
 
 scanAttr :: Word8 -> P ()
 scanAttr mask = do
-    skipUntilClass mask
+    skipAttr (if mask == cAttrDQ then 0x22 else 0x27)
     c <- peekByte
     when (c == 0xEF) (checkEF >> scanAttr mask)
 

@@ -100,6 +100,45 @@ textTests =
         , testCase "char refs" $ kids "<a>&#65;&#x42;&#x20AC;&#128512;</a>" @?= [NodeText (u "AB€😀")]
         , testCase "text merges around refs" $ kids "<a>x &amp; y</a>" @?= [NodeText "x & y"]
         , testCase "CRLF normalised" $ kids "<a>a\r\nb\rc\n</a>" @?= [NodeText "a\nb\nc\n"]
+        , testCase "stop bytes at every position in a word" $
+            -- the scanners skip eight bytes at a time; put each special byte
+            -- at every offset relative to a word boundary
+            mapM_
+                ( \k -> do
+                    let p = BC.replicate k 'x'
+                        q = BC.replicate (17 - k) 'y'
+                        el = docRoot . either (error . renderError) id . parse
+                        same doc = case (parse doc, C.parse doc) of
+                            (Right d, Right c) -> C.toDocument c @?= d
+                            (Left _, Left _) -> pure ()
+                            _ -> assertFailure ("DOMs disagree on " ++ show doc)
+                        fails doc = assertBool ("accepted " ++ show doc) (isLeft (parse doc))
+                    -- text
+                    elementChildren (el ("<a>" <> p <> "&amp;" <> q <> "</a>")) @?= [NodeText (p <> "&" <> q)]
+                    elementChildren (el ("<a>" <> p <> "\r\n" <> q <> "</a>")) @?= [NodeText (p <> "\n" <> q)]
+                    elementChildren (el ("<a>" <> p <> "]" <> q <> "</a>")) @?= [NodeText (p <> "]" <> q)]
+                    fails ("<a>" <> p <> "]]>" <> q <> "</a>")
+                    fails ("<a>" <> p <> "\1" <> q <> "</a>")
+                    fails ("<a>" <> p <> "\xEF\xBF\xBE" <> q <> "</a>")
+                    -- attribute values
+                    elementAttrs (el ("<a v='" <> p <> "&amp;\t\n\"" <> q <> "'/>")) @?= [Attribute "v" (p <> "&  \"" <> q)]
+                    elementAttrs (el ("<a v=\"" <> p <> "\r\n'" <> q <> "\"/>")) @?= [Attribute "v" (p <> " '" <> q)]
+                    fails ("<a v='" <> p <> "<" <> q <> "'/>")
+                    fails ("<a v='" <> p <> "\1" <> q <> "'/>")
+                    -- comments, CDATA, processing instructions
+                    elementChildren (el ("<a><!--" <> p <> "-" <> q <> "\r\n--></a>")) @?= [NodeComment (p <> "-" <> q <> "\n")]
+                    fails ("<a><!--" <> p <> "--" <> q <> "--></a>")
+                    elementChildren (el ("<a><![CDATA[" <> p <> "]]" <> q <> "<&]]></a>")) @?= [NodeCData (p <> "]]" <> q <> "<&")]
+                    elementChildren (el ("<a><?t " <> p <> "?" <> q <> "\r?></a>")) @?= [NodeInstruction (Instruction "t" (p <> "?" <> q <> "\n"))]
+                    fails ("<a><![CDATA[" <> p <> "\1" <> q <> "]]></a>")
+                    fails ("<a><!--" <> p <> "\xEF\xBF\xBF" <> q <> "--></a>")
+                    mapM_
+                        same
+                        [ "<a v='" <> p <> "&amp;" <> q <> "'>" <> p <> "&lt;" <> q <> "<!--" <> p <> "-" <> q <> "--><![CDATA[" <> p <> "]" <> q <> "]]></a>"
+                        , "<a>" <> p <> "\r" <> q <> "<?t " <> p <> "?" <> q <> "?></a>"
+                        ]
+                )
+                [0 .. 17]
         , testCase "CR in CDATA normalised" $ kids "<a><![CDATA[a\r\nb]]></a>" @?= [NodeCData "a\nb"]
         , testCase "] alone is fine" $ kids "<a>a]b]]c</a>" @?= [NodeText "a]b]]c"]
         , testCase "]]> rejected" $ "<a>a]]>b</a>" `failsWith` "]]>"

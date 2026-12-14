@@ -8,6 +8,10 @@ module Text.XML.Fast.Internal.Prim (
     byteClass,
     skipUntilClass,
     skipCharData,
+    skipComment,
+    skipPI,
+    skipCData,
+    skipAttr,
     peekByte,
     peekByteAt,
     matchEndName,
@@ -53,28 +57,30 @@ skipUntilClass (W8# m') = ParserT \_fp !_r eob s0 n st ->
      in go s0
 {-# INLINE skipUntilClass #-}
 
-{- | 'skipUntilClass' 'cText', eight bytes at a time (SWAR). A word is
-skipped whole when it contains no @<@, @&@, @]@, @0xEF@ and no byte below
-0x20; otherwise its bytes are classified one by one with the table (which
-lets TAB and LF through).
+{- | 'skipUntilClass', eight bytes at a time (SWAR). @skipWide m b1 b2 b3@
+stops at the bytes of class @m@, which must be among @b1@, @b2@, @b3@,
+@0xEF@ and the bytes below 0x20. A word is skipped whole when it contains
+none of those; otherwise its bytes are classified one by one with the table
+(which lets TAB and LF through where the class does). Never fails.
 -}
-skipCharData :: ParserT st r e ()
-skipCharData = ParserT \_fp !_r eob s0 n st ->
-    let ones = 0x0101010101010101##
+skipWide :: Word8 -> Word8 -> Word8 -> Word8 -> ParserT st r e ()
+skipWide (W8# m') (W8# b1) (W8# b2) (W8# b3) = ParserT \_fp !_r eob s0 n st ->
+    let !m = word8ToWord# m'
+        ones = 0x0101010101010101##
         highs = 0x8080808080808080##
         hasZero x = and# (and# (minusWord# x ones) (not# x)) highs
         bcast b = timesWord# ones b
-        lt = bcast 0x3C##
-        amp = bcast 0x26##
-        rsq = bcast 0x5D##
+        !s1 = bcast (word8ToWord# b1)
+        !s2 = bcast (word8ToWord# b2)
+        !s3 = bcast (word8ToWord# b3)
         ef = bcast 0xEF##
         below20 x = and# (and# (minusWord# x (bcast 0x20##)) (not# x)) highs
         wide s = case 8# <=# minusAddr# eob s of
             1# ->
                 let x = word64ToWord# (indexWord64OffAddr# s 0#)
                  in case or#
-                        (or# (hasZero (xor# x lt)) (hasZero (xor# x amp)))
-                        (or# (or# (hasZero (xor# x rsq)) (hasZero (xor# x ef))) (below20 x)) of
+                        (or# (hasZero (xor# x s1)) (hasZero (xor# x s2)))
+                        (or# (or# (hasZero (xor# x s3)) (hasZero (xor# x ef))) (below20 x)) of
                         0## -> wide (plusAddr# s 8#)
                         _ -> narrow s (plusAddr# s 8#)
             _ -> narrow s eob
@@ -83,17 +89,48 @@ skipCharData = ParserT \_fp !_r eob s0 n st ->
             1# -> case eqAddr# s eob of
                 1# -> OK# st () s n
                 _ -> wide s
-            _ -> case and# (classAt s) 0x01## of
+            _ -> case and# (classAt s) m of
                 0## -> narrow (plusAddr# s 1#) lim
                 _ -> OK# st () s n
      in -- a stop byte right away (typically the '<' of markup right after markup):
         -- answer from the table without loading a word
         case eqAddr# s0 eob of
             1# -> OK# st () s0 n
-            _ -> case and# (classAt s0) 0x01## of
+            _ -> case and# (classAt s0) m of
                 0## -> wide s0
                 _ -> OK# st () s0 n
+{-# INLINE skipWide #-}
+
+-- | Character data: stops at @<@, @&@, @]@, CR, 0xEF and illegal controls.
+skipCharData :: ParserT st r e ()
+skipCharData = skipWide cText 0x3C 0x26 0x5D
 {-# INLINE skipCharData #-}
+
+-- | Inside a comment: stops at @-@, CR, 0xEF and illegal controls.
+skipComment :: ParserT st r e ()
+skipComment = skipWide cComment 0x2D 0x2D 0x2D
+{-# INLINE skipComment #-}
+
+{- | Inside a processing instruction: stops at @?@, CR, 0xEF and illegal
+controls.
+-}
+skipPI :: ParserT st r e ()
+skipPI = skipWide cPI 0x3F 0x3F 0x3F
+{-# INLINE skipPI #-}
+
+-- | Inside a CDATA section: stops at @]@, CR, 0xEF and illegal controls.
+skipCData :: ParserT st r e ()
+skipCData = skipWide cCData 0x5D 0x5D 0x5D
+{-# INLINE skipCData #-}
+
+{- | Inside an attribute value quoted with @q@: stops at @q@, @<@, @&@, TAB,
+LF, CR, 0xEF and illegal controls.
+-}
+skipAttr :: Word8 -> ParserT st r e ()
+skipAttr q
+    | q == 0x22 = skipWide cAttrDQ 0x22 0x3C 0x26
+    | otherwise = skipWide cAttrSQ 0x27 0x3C 0x26
+{-# INLINE skipAttr #-}
 
 -- | The current byte, or @-1@ at end of input. Does not consume.
 peekByte :: ParserT st r e Int
