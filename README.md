@@ -6,9 +6,10 @@ A fast, **complete** non-validating XML 1.0 parser for Haskell, built on
 Most fast Haskell XML parsers get their speed by skipping work: they don't
 decode entities, check well-formedness or handle DTDs. fast-xml does all of
 that and passes the whole applicable W3C XML Conformance Test Suite. Even
-so, it is as fast as the fastest unchecked parsers (xeno, hexml) on small
-documents, its array-backed compact DOM beats xeno on large record-style
-documents, and it is 15–30× faster than `xml-conduit` across the board.
+so, its array-backed compact DOM builds a tree faster than xeno, which does
+none of that checking, on every input we benchmark, and with a walk of the
+tree it is level with or ahead of hexml's C parser. Its ordinary DOM is
+20–28× faster than `xml-conduit`.
 
 ```haskell
 import qualified Data.ByteString as B
@@ -135,39 +136,55 @@ cabal test
 
 ## Performance
 
-`cabal bench`, GHC 9.14.1 `-O2`, `+RTS -A64m`, aarch64 (10 cores, one used).
-Every parser's result is forced completely.
+`cabal bench`, GHC 9.14.1 `-O2`, `+RTS -A64m`, aarch64, one core used. The
+machine is a shared VM, so compare columns rather than absolute times;
+differences under about 5% are noise.
 
-| input | fast-xml DOM | fast-xml compact | fast-xml SAX | xeno DOM | hexml |
-|---|---|---|---|---|---|
-| small, 4 KB | **9.9 µs** | 13.5 µs | 9.4 µs | 11.8 µs | 10.0 µs |
-| records, 8.7 MB | 38.8 ms | 23.1 ms | 17.7 ms | 24.3 ms | **17.0 ms** |
-| prose, 5 MB (entities, CDATA, comments) | 23.4 ms | 14.2 ms | 10.3 ms | 8.6 ms | **7.8 ms** |
-| deep, 5000 levels | 686 µs | 802 µs | 557 µs | 707 µs | **677 µs** |
+**Parse only** (build the tree, don't look at it):
 
-Bold marks the fastest tree-building parser. The table comes from one run;
-the machine is a shared VM, so compare columns rather than absolute times.
-The DOM columns include a full walk of the resulting tree. Measuring the parse
-alone, the compact DOM against xeno's DOM is 8.8 vs 9.3 µs, 16.7 vs 20.2 ms,
-11.1 vs 7.4 ms and 566 vs 468 µs.
+| input | fast-xml compact | xeno DOM |
+|---|---|---|
+| small, 4 KB | **4.77 µs** | 7.06 µs |
+| records, 8.7 MB | **8.71 ms** | 15.2 ms |
+| prose, 5 MB (entities, CDATA, comments) | **5.01 ms** | 5.13 ms |
+| deep, 5000 levels | **220 µs** | 345 µs |
 
-The complete parsers `xml-conduit` and `xml` are far slower (measured in an
-earlier run: 150 µs and 361 µs on the small input, 501 ms and 2.62 s on
-records, 482 ms and over 120 s on prose), so they are left out of the table.
+**Parse, then visit every element and attribute** (with `childElements`
+for the compact DOM, which like xeno's and hexml's `children` lists
+elements only). fast-xml's ordinary DOM is forced completely instead:
+
+| input | fast-xml DOM | fast-xml compact | xeno DOM | hexml |
+|---|---|---|---|---|
+| small, 4 KB | **5.49 µs** | 6.18 µs | 9.42 µs | 7.38 µs |
+| records, 8.7 MB | 20.1 ms | **11.2 ms** | 17.8 ms | 13.6 ms |
+| prose, 5 MB | 13.6 ms | 6.02 ms | 7.60 ms | **5.85 ms** |
+| deep, 5000 levels | **365 µs** | 366 µs | 559 µs | 550 µs |
+
+**Event parsers:**
+
+| input | fast-xml SAX (count elements) | xeno SAX (`validate`) |
+|---|---|---|
+| small, 4 KB | 5.43 µs | **3.49 µs** |
+| records, 8.7 MB | 10.6 ms | **5.40 ms** |
+| prose, 5 MB | 5.74 ms | **1.74 ms** |
+| deep, 5000 levels | 329 µs | **107 µs** |
+
+The complete parser `xml-conduit` took 117 µs, 402 ms, 378 ms and 9.88 ms
+on the same four inputs in a run just before, so it is left out of the
+tables. `xml` was slower
+still in an earlier run, at over 120 s on prose.
 
 **Not equal work.** xeno and hexml do not decode entity or character
-references, do not normalise attributes or line endings, do not check
-characters, names or (in hexml's case) much of the syntax, and know nothing
-about DTDs. xeno's `validate` (a SAX pass that checks only tag balance) is
-2–5× faster than fast-xml's SAX for the same reason. `xml-conduit` and `xml`
-are complete parsers, like fast-xml.
+references, normalise attributes or line endings, or check characters or
+names. hexml also skips much of the syntax, and neither knows anything about
+DTDs. xeno's `validate` checks only that tags balance. That is why it beats
+fast-xml's SAX, which does all of the checking. `xml-conduit` and `xml` are
+complete parsers, like fast-xml.
 
 On large documents the ordinary DOM pays for garbage collection of its
 heap-allocated tree. The compact DOM avoids that the same way xeno does,
 with a flat array of offsets. Text with references is decoded straight into
-a side buffer, without intermediate chunks. What remains on the prose input
-is the cost of decoding entity and character references and of checking
-characters, which xeno and hexml skip.
+a side buffer, without intermediate chunks.
 
 ### How
 

@@ -421,6 +421,21 @@ compact =
                 C.textContent r @?= "onetwotail"
                 length (C.descendants r) @?= 3
                 map C.kind (C.children r) @?= [C.ElementNode, C.ElementNode, C.ElementNode, C.TextNode]
+            , testCase "childElements is children without the other nodes" $ do
+                let docs =
+                        [ "<a>t<b/><!--c--><?p d?><![CDATA[x]]><b>u<c/></b>v</a>"
+                        , "<!DOCTYPE a [<!ENTITY e '<b/>t<c/>'>]><a>x&e;&amp;<d/>&e;</a>"
+                        , "<a>only text &amp; refs</a>"
+                        , "<a/>"
+                        ]
+                    everywhere f nd = f nd : concatMap (everywhere f) (C.children nd)
+                mapM_
+                    ( \doc -> do
+                        let Right d = C.parse doc
+                            names f = map (map C.name) (everywhere f (C.root d))
+                        names C.childElements @?= names (filter C.isElement . C.children)
+                    )
+                    docs
             , testCase "raw text accessors" $ do
                 let Right d = C.parse "<!DOCTYPE r [<!ENTITY t 'T'>]><r>a&amp;b&t;\r\nc<i>&#65;</i></r>"
                     r = C.root d

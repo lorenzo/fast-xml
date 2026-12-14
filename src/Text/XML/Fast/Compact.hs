@@ -939,12 +939,23 @@ children (Node d i)
         | j >= end = []
         | otherwise = Node d j : go (next d j)
 
+{- | The child elements: 'children' without the text, comment and
+processing-instruction nodes. Skips those records directly, without
+building a node for each.
+-}
 childElements :: Node -> [Node]
-childElements = filter isElement . children
-{-# INLINE childElements #-}
+childElements (Node d i)
+    | at d i /= TagElement = []
+    | otherwise = go (firstChild d i)
+  where
+    end = subtreeEnd d i
+    go j
+        | j >= end = []
+        | at d j == TagElement = Node d j : go (subtreeEnd d j)
+        | otherwise = go (next d j)
 
 childrenNamed :: B.ByteString -> Node -> [Node]
-childrenNamed n = filter (\c -> isElement c && name c == n) . children
+childrenNamed n = filter (\c -> name c == n) . childElements
 
 child :: B.ByteString -> Node -> Maybe Node
 child n e = case childrenNamed n e of

@@ -75,10 +75,11 @@ instance NFData (Forced XenoDOM.Node) where
       where
         walk x = sum (map walk (XenoDOM.children x)) + length (XenoDOM.attributes x) + 1 :: Int
 instance NFData (Forced Compact.Document) where
-    -- the array is built strictly; walk it like the xeno and hexml trees
+    -- the array is built strictly; walk it like the xeno and hexml trees,
+    -- whose children are elements only
     rnf (Forced d) = walk (Compact.root d) `seq` ()
       where
-        walk x = sum (map walk (Compact.children x)) + length (Compact.attributes x) + 1 :: Int
+        walk x = sum (map walk (Compact.childElements x)) + length (Compact.attributes x) + 1 :: Int
 instance NFData (Forced Conduit.Document) where
     rnf (Forced d) = rnf d
 
