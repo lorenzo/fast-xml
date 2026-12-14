@@ -10,9 +10,18 @@ license:            BSD-3-Clause
 license-file:       LICENSE
 author:             Lorenzo
 maintainer:         Lorenzo
+homepage:           https://github.com/lorenzo/fast-xml
+bug-reports:        https://github.com/lorenzo/fast-xml/issues
 category:           XML, Parsing, Streaming
 build-type:         Simple
+extra-doc-files:    CHANGELOG.md
 tested-with:        GHC == 9.14.1
+
+
+source-repository head
+  type:     git
+  location: https://github.com/lorenzo/fast-xml.git
+  subdir:   fast-xml-streamly
 
 common shared
   default-language: GHC2021
@@ -39,7 +48,7 @@ test-suite fast-xml-streamly-test
   main-is:          Main.hs
   ghc-options:      -Wno-incomplete-uni-patterns
   build-depends:
-      base
+      base < 5
     , bytestring
     , fast-xml
     , fast-xml-streamly

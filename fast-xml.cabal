@@ -26,9 +26,12 @@ license:            BSD-3-Clause
 license-file:       LICENSE
 author:             Lorenzo
 maintainer:         Lorenzo
+homepage:           https://github.com/lorenzo/fast-xml
+bug-reports:        https://github.com/lorenzo/fast-xml/issues
 category:           XML, Parsing
 build-type:         Simple
 extra-doc-files:    README.md
+                    CHANGELOG.md
 tested-with:        GHC == 9.14.1
 
 flag check-bounds
@@ -40,6 +43,11 @@ flag check-bounds
     interrupted, so the test suite's timeout turns a hang into a failure.
   default:     False
   manual:      True
+
+
+source-repository head
+  type:     git
+  location: https://github.com/lorenzo/fast-xml.git
 
 common shared
   default-language: GHC2021
@@ -104,7 +112,7 @@ test-suite fast-xml-test
   other-modules:    Conformance, Fuzz, Incremental, Patterns, Review, Streaming
   ghc-options:      -threaded -Wno-incomplete-uni-patterns -Wno-incomplete-patterns
   build-depends:
-      base
+      base < 5
     , bytestring
     , containers
     , deepseq
@@ -134,7 +142,7 @@ test-suite fast-xml-inspection
     Text.XML.Fast.Internal.RawText
     Text.XML.Fast.Internal.Text
   build-depends:
-      base
+      base < 5
     , bytestring
     , containers
     , deepseq
@@ -151,7 +159,7 @@ benchmark fast-xml-bench
   main-is:          Main.hs
   ghc-options:      -rtsopts "-with-rtsopts=-A64m"
   build-depends:
-      base
+      base < 5
     , bytestring
     , deepseq
     , fast-xml
