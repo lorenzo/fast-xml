@@ -55,15 +55,27 @@ up over many kept strings.
 * **A leak:** you keep a few values for longer, in a cache, a `Map` of ids or a long-lived
   record, built from a large document. Each of them pins the entire input.
 
-Copy what outlives the document; copying is cheap next to parsing:
+A typical case: read a large catalogue once at startup, and keep a small table from it for as
+long as the program runs. The table is tiny, but without the copies every key and value in it
+would pin the whole file. Copying is cheap next to parsing:
 
 ```haskell
--- one string: B.copy gives it a buffer of its own
-titles doc = map (B.copy . X.textContent) (X.descendantsNamed "title" (X.docRoot doc))
+import qualified Data.ByteString as B
+import qualified Data.Map.Strict as M
+import Text.XML.Fast (XmlError, attr, child, textContent)
+import qualified Text.XML.Fast.SAX as SAX
 
--- a whole subtree: copyElement copies all its strings into one new buffer
-config doc = X.copyElement <$> X.child "config" (X.docRoot doc)
+loadPrices :: B.ByteString -> Either XmlError (M.Map B.ByteString B.ByteString)
+loadPrices = SAX.foldElements (\depth n -> depth == 1 && n == "product") add M.empty
+  where
+    add prices product = case (attr "sku" product, child "price" product) of
+      (Just sku, Just price) -> M.insert (B.copy sku) (B.copy (textContent price)) prices
+      _ -> prices
 ```
+
+To keep `Text` instead, `T.decodeUtf8 sku` copies on its own, so no `B.copy` is needed. To
+keep a whole subtree, `copyElement` copies all its strings into one new buffer:
+`copyElement <$> child "settings" root`.
 
 With the compact DOM, copy the strings you take out of it, or convert a subtree with
 `C.toElement` and copy that. Its `textT` and `textContentT` return `Text` that shares the input
