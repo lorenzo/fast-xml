@@ -14,6 +14,7 @@ module Text.XML.Fast.Internal.Monad (
     emptyAttList,
     addAttDef,
     initialEnv,
+    expansionLimit,
     failAt,
     expect,
     runTop,
@@ -124,14 +125,17 @@ data Env = Env
 
 -- | The environment at the start of an input of @len@ bytes.
 initialEnv :: ParseOptions -> Int -> Env
-initialEnv o len = Env M.empty M.empty M.empty [] False False o limit M.empty M.empty
+initialEnv o len = Env M.empty M.empty M.empty [] False False o (expansionLimit o len) M.empty M.empty
+
+-- | The bytes that may be expanded in an input of @len@ bytes.
+expansionLimit :: ParseOptions -> Int -> Int
+expansionLimit o len = max (optEntityExpansionLimit o) scaled
   where
     ratio = optEntityExpansionRatio o
     scaled
         | ratio <= 0 = 0
         | len > maxBound `div` ratio = maxBound
         | otherwise = ratio * len
-    limit = max (optEntityExpansionLimit o) scaled
 
 failAt :: String -> P a
 failAt msg = do

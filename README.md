@@ -1,17 +1,17 @@
 # fast-xml
 
-A fast, **complete** non-validating XML 1.0 parser for Haskell, built on
+A fast, **complete**, non-validating XML 1.0 parser for Haskell, built on
 [flatparse](https://hackage.haskell.org/package/flatparse).
 
-Most fast Haskell XML parsers get their speed by skipping work: they don't
-decode entities, check well-formedness or handle DTDs. fast-xml does all of
-that and passes the whole applicable W3C XML Conformance Test Suite. Even
-so, its array-backed compact DOM builds a tree faster than xeno, which does
-none of that checking, on every input we benchmark, and with a walk of the
-tree it is level with or ahead of hexml's C parser. Its ordinary DOM is
-20–28× faster than `xml-conduit`.
+* **Fast.** Parsing and walking the tree, the compact DOM beats xeno on every input we
+  benchmark and is level with or ahead of hexml's C parser. The ordinary DOM is 22–32× faster
+  than `xml-conduit`.
+* **Complete.** Most fast parsers skip entities, DTDs and well-formedness checks. fast-xml
+  does them all, and passes the whole applicable W3C XML Conformance Test Suite.
+* **Safe by default.** No external entities (no XXE), and capped entity expansion.
 
 ```haskell
+{-# LANGUAGE OverloadedStrings #-}
 import qualified Data.ByteString as B
 import qualified Text.XML.Fast as X
 
@@ -24,247 +24,286 @@ main = do
                        (X.descendantsNamed "title" (X.docRoot doc))
 ```
 
-## Features
+## Which API do I use?
 
-* **DOM** (`Text.XML.Fast.Parser`): strict tree of `Element`s and `Node`s.
-  Names, attribute values and text are UTF-8 `ByteString`s, and **zero-copy
-  slices of the input** whenever no decoding was needed (see
-  [Keeping strings after parsing](#keeping-strings-after-parsing)).
-* **Compact DOM** (`Text.XML.Fast.Compact`): the whole tree in one unboxed
-  `Int` array of offsets into the input, navigated through cheap cursors.
-  The garbage collector has almost nothing to trace, which makes this the
-  fastest way to get a tree out of a large document. `textT` and
-  `textContentT` return `Text` without validating the UTF-8 again, and
-  `toElement` converts to the ordinary DOM.
-* **SAX fold** (`Text.XML.Fast.SAX`): stream events into an accumulator
-  without building a tree. Runs the same checks as the DOM parser. Also with
-  callbacks in IO (`Text.XML.Fast.SAX.IO`), and as a fold over selected
-  elements, each parsed into an `Element`.
-* **Huge files** (`Text.XML.Fast.File`): `mapFile` maps a file into memory
-  instead of reading it, so with SAX or `forEachElement` a document of any
-  size is parsed in a small, constant heap (see [Huge files](#huge-files)).
-* **Full well-formedness checking**: valid UTF-8, legal XML characters
-  (including U+FFFE/U+FFFF), XML 1.0 5th-edition `Name` rules (Unicode), tag
-  matching, unique attributes, `--` in comments, `]]>` in text, XML
-  declaration syntax, DTD syntax.
-* **References and entities**: predefined and character references; general
-  entities declared in the internal DTD subset, including entities whose
-  replacement text contains markup; internal parameter entities; entity
-  values with nested references; correct handling of `&#38;#38;`-style
-  double escaping.
-* **Attribute normalisation** (§3.3.3), including `<!ATTLIST>` **default
-  values** and whitespace collapsing for non-CDATA attribute types.
-* **Line-ending normalisation** (`\r\n` and `\r` → `\n`).
-* **Safe by default**: external entities are never fetched (no XXE), and
-  entity expansion is capped in nesting depth and in total bytes, in
-  proportion to the size of the input (at least 10 MiB, plus five bytes per
-  byte of input), with attributes added from defaults counted too: billion
-  laughs and quadratic blowup are rejected. The limits are configurable
-  through `ParseOptions`.
-* **Encodings**: UTF-8 (with or without BOM), UTF-16 LE/BE (with BOM),
-  US-ASCII and ISO-8859-1. A BOM that contradicts the declaration is an error.
-* **Namespaces** (`Text.XML.Fast.Namespace`): a separate resolution pass to
-  expanded names, checking every Namespaces-in-XML-1.0 constraint. Documents
-  that don't use namespaces pay nothing for it.
-* **Rendering** (`Text.XML.Fast.Render`): `parse . render == Right`
-  (property-tested).
-* **Query helpers** (`Text.XML.Fast.Query`): `children`, `child`,
-  `descendantsNamed`, `attr`, `textContent`, `stripWhitespace`, `toText`, ...
-* **Errors** with line, column and byte offset (into the input as given,
-  also after a byte order mark or transcoding).
+| I want | Use |
+|---|---|
+| a tree to transform, build or render | [`Text.XML.Fast`](#dom): `parse` |
+| a tree to read data out of, fast | [`Text.XML.Fast.Compact`](#compact-dom) |
+| events, no tree | [`Text.XML.Fast.SAX`](#sax): `fold` |
+| one record at a time | [`foldElements`, `forEachElement`](#one-record-at-a-time) |
+| a huge file on disk | [`mapFile`](#huge-files) with SAX or `forEachElement` |
+| a stream (pipe, socket, decompressor) | [`Text.XML.Fast.Stream`](#streams), or the [conduit/streamly adapters](#conduit-and-streamly) |
 
-### Compact DOM example
+The examples assume `OverloadedStrings`, and `import qualified Data.ByteString as B`.
+
+## DOM or compact DOM?
+
+Both parse with the same checks. Pick by what you do with the tree:
+
+| | DOM (`Text.XML.Fast`) | compact DOM (`Text.XML.Fast.Compact`) |
+|---|---|---|
+| the tree is | ordinary Haskell data: `Element`, `Node`, lists | read-only cursors into one flat array |
+| you can | pattern match, transform, build, `render`, resolve namespaces | read and navigate (accessors or pattern synonyms) |
+| speed, parse and walk | level on small input, 1.3–2.2× slower on larger ones | fastest |
+| garbage collection | traces the whole tree | almost nothing to trace |
+| decoding | every string once, while parsing | text with references, on each access |
+
+Use the DOM for configuration, documents you change or generate, and namespaces. Use the
+compact DOM to pull data out of large documents. `C.toElement` converts a compact subtree
+to the DOM when you need both.
+
+## DOM
+
+`Text.XML.Fast` (example above) gives a strict tree of `Element`s and `Node`s. Names,
+attribute values and text are UTF-8 `ByteString`s. It also has the query helpers (`children`,
+`childrenNamed`, `child`, `descendants`, `descendantsNamed`, `attr`, `textContent`, `ownText`,
+`stripWhitespace`, `localName`, `prefix`, `toText`) and `render`, for which
+`parse . render == Right` is property-tested.
+
+## Compact DOM
+
+`Text.XML.Fast.Compact` keeps the whole tree in one unboxed `Int` array of offsets into the
+input, read through cheap cursors.
 
 ```haskell
+import Text.XML.Fast (XmlError)
 import qualified Text.XML.Fast.Compact as C
 
-prices :: B.ByteString -> Either X.XmlError [B.ByteString]
+prices :: B.ByteString -> Either XmlError [B.ByteString]
 prices input = do
   doc <- C.parse input
   pure [ C.textContent p | b <- C.childElements (C.root doc), Just p <- [C.child "price" b] ]
-```
 
-Nodes can also be taken apart with read-only pattern synonyms. Their
-fields are lazy, and in optimised builds a walk written with them
-allocates the same as one written with the accessors:
-
-```haskell
+-- or with the read-only pattern synonyms
 bookPrices :: C.Node -> [B.ByteString]
 bookPrices (C.Elem "book" _ es) = [t | C.Element "price" _ [C.Text t] <- es]
 bookPrices _ = []
 ```
 
-`Element` binds all children and `Elem` only the child elements; use one
-of the two throughout a match. The other patterns are `Text`, `CData`,
-`Comment` and `Instruction`.
+* `Element` binds all children, `Elem` only the child elements: use one of the two throughout
+  a match. The other patterns are `Text`, `CData`, `Comment` and `Instruction`.
+* Pattern fields are lazy. In optimised builds, patterns allocate the same as the accessors.
+* `textT` and `textContentT` return `Text` without validating the UTF-8 again.
 
-### SAX example
+## SAX
+
+`Text.XML.Fast.SAX` folds events into an accumulator without building a tree, with the same
+checks as the DOM parser. `Text.XML.Fast.SAX.IO` is the same with callbacks in IO.
 
 ```haskell
+import Text.XML.Fast (XmlError)
 import qualified Text.XML.Fast.SAX as SAX
 
-countElements :: B.ByteString -> Either X.XmlError Int
+countElements :: B.ByteString -> Either XmlError Int
 countElements = SAX.fold SAX.defaultHandler { SAX.onStartElement = \n _ _ -> n + 1 } 0
 ```
 
-### Huge files
+### One record at a time
 
-Map the file with `mapFile` rather than reading it: the operating system
-loads its pages as the parser reaches them and can drop them again, so the
-file costs address space, not memory. Then use an interface that builds no
-tree for the whole document: SAX, or `forEachElement`, which hands you one
-record at a time as an ordinary `Element`:
+`foldElements` parses each selected element into an `Element`, so only one record is in
+memory. The selector gets the depth (the root is at 0) and the name. `forEachElement` does
+the same with an IO action (next example).
 
 ```haskell
-import Text.XML.Fast
+import qualified Data.ByteString.Char8 as BC
+import Text.XML.Fast (XmlError, attr)
+import qualified Text.XML.Fast.SAX as SAX
+
+-- the total of the "price" attributes of the <item> children of the root
+total :: B.ByteString -> Either XmlError Double
+total = SAX.foldElements (\depth n -> depth == 1 && n == "item") add 0
+  where add acc e = acc + maybe 0 (read . BC.unpack) (attr "price" e)
+```
+
+## Huge files
+
+`mapFile` maps a file into memory instead of reading it. The operating system loads pages as
+the parser reaches them and can drop them again, so the file costs address space, not memory.
+Use it with SAX or `forEachElement`, which build no tree for the whole document.
+
+```haskell
+import Text.XML.Fast (attr, renderError)
 import Text.XML.Fast.File (mapFile)
 import qualified Text.XML.Fast.SAX.IO as SAXIO
 
 main :: IO ()
 main = do
-    input <- mapFile "orders.xml"
-    r <- SAXIO.forEachElement (\depth n -> depth == 1 && n == "order") store input
-    either (fail . renderError) pure r
+  input <- mapFile "orders.xml"
+  r <- SAXIO.forEachElement (\depth n -> depth == 1 && n == "order") store input
+  either (fail . renderError) pure r
   where
-    store order = ... -- one <order> element, with everything inside it
+    store order = print (attr "id" order)  -- one <order> element, with everything inside it
 ```
 
-On a 6.7 GB file of 40 million records, the heap stayed under 50 KB with
-each of these. The pure SAX fold took 19 s, `SAXIO.fold` 22 s, and
-`forEachElement` (building each record as an `Element`) 31 s.
+On a 6.7 GB file of 40 million records, the heap stayed under 50 KB with each of these. The
+pure SAX fold took 19 s, `SAXIO.fold` 22 s, and `forEachElement` (building each record as an
+`Element`) 31 s.
 
-Things to know:
+* Callbacks run during the parse, so they may already have run for the start of a document
+  that turns out to be malformed later. Throw an exception from a callback to stop early.
+* Elements and strings point into the mapped file: use `copyElement` on what you keep
+  (see [below](#keeping-strings-after-parsing)).
+* The whole input is checked to be valid UTF-8 first, an extra fast pass over the file. A
+  UTF-16 or ISO-8859-1 file is transcoded to UTF-8 in memory, which needs memory the size of
+  the file.
+* The file must not be truncated while it is mapped (the program would stop with a bus
+  error). Pipes are read into memory, and on Windows `mapFile` is `readFile`.
 
-* The callbacks run while the document is parsed, so they may already have
-  run for the start of a document that turns out to be malformed later.
-  Throw an exception from a callback to stop early.
-* The elements and strings point into the mapped file
-  (see [below](#keeping-strings-after-parsing)): use `copyElement` on what
-  you keep.
-* The whole input is checked to be valid UTF-8 before parsing starts, an
-  extra fast pass over the file. A UTF-16 or ISO-8859-1 file is transcoded
-  to UTF-8 in memory first, which needs memory the size of the file.
-* The entity expansion limit grows with the input (five bytes of expansion
-  per byte, and at least 10 MiB), so a large file may use entities
-  throughout. Attributes added from `<!ATTLIST>` defaults count too.
-* The file must not be truncated while it is mapped (the program would stop
-  with a bus error). Pipes are read into memory, and on Windows `mapFile` is
-  `readFile`.
+## Streams
 
-### Keeping strings after parsing
-
-Strings that needed no decoding point into the input buffer, and the
-garbage collector frees whole buffers, never parts of one. So any such
-string you keep keeps the **entire input** alive: ten titles kept from a
-20 MB file hold on to all 20 MB. While you still hold the document that
-costs nothing. If you keep a few strings after you're done with it, copy
-them:
+`Text.XML.Fast.Stream` parses a document as it arrives, one chunk at a time, from a pipe, a
+socket or a decompressor. Memory is bounded by the largest piece of markup or run of text, or
+the largest selected element. Events and checks are those of SAX.
 
 ```haskell
--- each title holds only its own bytes; the input can be freed
-titles doc = map (B.copy . X.textContent) (X.descendantsNamed "title" (X.docRoot doc))
+import qualified Data.ByteString.Lazy as BL
+import Text.XML.Fast (defaultParseOptions, renderError)
+import Text.XML.Fast.Stream
 
--- keep one subtree: all of its strings are copied into one new buffer
-config doc = X.copyElement <$> X.child "config" (X.docRoot doc)
+-- count the <order> children of the root of a document on standard input
+main :: IO ()
+main = do
+  input <- BL.getContents
+  let p = newSelectingParser defaultParseOptions (\depth n -> depth == 1 && n == "order")
+      count k (EventElement _) = k + 1
+      count k _ = k
+  either (fail . renderError) print (foldLazy p count (0 :: Int) input)
 ```
 
-Don't copy what you only use while the document is around. The same goes
-for the compact DOM and SAX callbacks. The
-[`Text.XML.Fast`](src/Text/XML/Fast.hs) module documentation lists which
-strings share the input.
+`newParser` reports every event; `newSelectingParser` reports each selected element as one
+`EventElement`. Drive either with a fold, or feed chunks yourself:
 
-### What "non-validating" leaves out
+```haskell
+foldLazy   :: Parser -> (s -> Event -> s)    -> s -> BL.ByteString -> Either XmlError s
+foldHandle :: Parser -> (s -> Event -> IO s) -> s -> Handle        -> IO (Either XmlError s)
+foldChunks :: Monad m => Parser -> m B.ByteString -> (s -> Event -> m s) -> s -> m (Either XmlError s)
+feed       :: Parser -> B.ByteString -> ([Event], Either XmlError Parser)
+endOfInput :: Parser -> ([Event], Maybe XmlError)
+```
 
-The XML spec lets a non-validating processor skip the external DTD subset
-and external entities, and fast-xml does. An undeclared entity is still an
-error, except where §4.1 says it isn't (the DTD has an external subset or
-parameter-entity references, and `standalone` isn't `yes`). In that case the
-reference is skipped, as expat does. XML 1.1 is not supported.
+### Conduit and streamly
+
+The packages `fast-xml-conduit` and `fast-xml-streamly` (in this repository) each provide
+`events` and `elements`, and throw `XmlError` as an exception.
+
+```haskell
+import Conduit
+import Data.Conduit.Zlib (ungzip)  -- from conduit-extra
+import Text.XML.Fast (elementAttrs)
+import Text.XML.Fast.Conduit (elements)
+
+-- print the attributes of the <record> children of the root of a gzipped file
+main :: IO ()
+main = runConduitRes $
+  sourceFile "dump.xml.gz" .| ungzip
+    .| elements (\depth n -> depth == 1 && n == "record")
+    .| mapM_C (liftIO . print . elementAttrs)
+```
+
+With streamly: `elements sel :: Stream m ByteString -> Stream m Element`, the same for `events`.
+
+### Stream numbers and caveats
+
+* On the 6.7 GB file above, read as a stream, memory stayed under 15 MB (heap under 700 KB)
+  in each case. `foldLazy` over a lazily read file took 23 s for every event, and 18 s
+  selecting the 40 million records as `Element`s. `foldHandle` (callbacks in IO) took 28 s.
+* On the benchmark documents below, streaming in 64 KB chunks takes 1.4 to 1.7 times as long
+  as SAX over the whole input: for a file on disk, `mapFile` with SAX is faster.
+* Through the adapters, on a 97 MB file of 600,000 records: every event took 265 ms with
+  `foldLazy`, 331 ms through streamly and 381 ms through conduit. Selecting the records took
+  about 230 ms with either.
+* Events are reported before the rest of the document is checked, and their strings are
+  slices of the chunks: the first two huge-file caveats apply.
+* For a malformed document, the error can differ from the one the other parsers report: they
+  check the encoding of the whole input first, while the stream reports whichever problem
+  comes first. On the W3C test files, mutated, both reject the same inputs, and 99.5% of the
+  errors are identical.
+* The entity expansion limit grows with the input read so far, not with the whole input.
+* A UTF-16 or ISO-8859-1 stream is transcoded chunk by chunk, so it needs no more memory than
+  UTF-8.
+
+## Namespaces
+
+`Text.XML.Fast.Namespace` is a separate pass that resolves names to expanded names and checks
+every Namespaces-in-XML-1.0 constraint. Documents that don't use namespaces pay nothing.
+
+```haskell
+import Text.XML.Fast (Document)
+import Text.XML.Fast.Namespace
+
+rootNamespace :: Document -> Either String (Maybe B.ByteString)
+rootNamespace doc = qnNamespace . neName <$> resolve doc
+```
+
+## What is checked
+
+* **Well-formedness:** UTF-8, legal characters, XML 1.0 5th-edition names, tag matching,
+  unique attributes, comments, `]]>` in text, XML declaration and DTD syntax.
+* **Entities:** predefined and character references, internal general and parameter
+  entities (including ones containing markup), and `<!ATTLIST>` defaults with §3.3.3
+  normalisation. Line endings become `\n`.
+* **Encodings:** UTF-8 (with or without BOM), UTF-16 LE/BE, US-ASCII, ISO-8859-1.
+* **Errors** give line, column and byte offset into the input as given.
+* **Non-validating:** the external DTD subset and external entities are skipped, as the spec
+  allows. An undeclared entity is an error unless §4.1 says otherwise, and is then skipped,
+  as expat does. XML 1.1 is not supported.
+
+## Safety limits
+
+No external entities are ever fetched (no XXE). Entity expansion is capped at the larger of
+10 MiB and 5 bytes per input byte, attribute defaults included, which stops billion laughs
+and quadratic blowup. Entity nesting is capped at 64. Change them in `ParseOptions`
+(`optEntityExpansionLimit`, `optEntityExpansionRatio`, `optEntityDepthLimit`) with any
+`...With` function.
+
+## Keeping strings after parsing
+
+Strings that needed no decoding are slices of the input, so keeping one keeps the whole input
+alive. Copy what you keep once you're done with the document (this applies to every API):
+
+```haskell
+titles doc = map (B.copy . X.textContent) (X.descendantsNamed "title" (X.docRoot doc))
+config doc = X.copyElement <$> X.child "config" (X.docRoot doc)  -- one copy for the subtree
+```
 
 ## Conformance
 
-The test suite runs the [W3C XML Conformance Test
-Suite](https://www.w3.org/XML/Test/) (fetch it with `scripts/fetch-xmlts.sh`;
-without it the tests are skipped). The test catalogues are themselves read
-with fast-xml.
-
-All **1727** applicable tests pass (and for each one the compact DOM must
-produce exactly the same document as the regular DOM): every standalone `valid`, `invalid` and
-`not-wf` test for XML 1.0 5th edition from the James Clark, Sun, OASIS/NIST,
-IBM, Fuji Xerox and Edinburgh suites, plus the Namespaces 1.0 tests (checked
-through `resolve`). Tests that need external entities, and XML 1.1 tests, are
-skipped. 236 further unit, regression and QuickCheck tests cover the rest of
-the API.
+All **1727** applicable tests of the [W3C XML Conformance Test Suite](https://www.w3.org/XML/Test/)
+pass, for both the DOM and the compact DOM, which must produce identical documents. That is
+every standalone XML 1.0 test of the James Clark, Sun, OASIS/NIST, IBM, Fuji Xerox and
+Edinburgh suites, plus the Namespaces 1.0 tests. 248 further tests cover the rest of the API.
 
 ```bash
-./scripts/fetch-xmlts.sh
+./scripts/fetch-xmlts.sh   # without it, the conformance tests are skipped
 cabal test
 ```
 
 ## Performance
 
-`cabal bench`, GHC 9.14.1 `-O2`, `+RTS -A64m`, aarch64, one core used. The
-machine is a shared VM, so compare columns rather than absolute times;
-differences under about 5% are noise.
+`cabal bench`, GHC 9.14.1 `-O2`, `+RTS -A64m`, aarch64, one core, on a shared VM: compare
+columns, not absolute times; differences under 5% are noise. The tree parsers' times include
+visiting every element and attribute.
 
-**Parse only** (build the tree, don't look at it):
+| input | fast-xml DOM | fast-xml compact | fast-xml SAX | xeno DOM | hexml | xml-conduit |
+|---|---|---|---|---|---|---|
+| small, 4 KB | **6.00 µs** | 6.09 µs | 4.99 µs | 8.70 µs | 7.07 µs | 145 µs |
+| records, 8.7 MB | 19.8 ms | **10.9 ms** | 9.38 ms | 18.8 ms | 13.0 ms | 446 ms |
+| prose, 5 MB (entities, CDATA) | 13.1 ms | **5.88 ms** | 6.49 ms | 6.86 ms | 6.19 ms | 414 ms |
+| deep, 5000 levels | 501 µs | **398 µs** | 374 µs | 604 µs | 549 µs | 15.2 ms |
 
-| input | fast-xml compact | xeno DOM |
-|---|---|---|
-| small, 4 KB | **5.01 µs** | 6.87 µs |
-| records, 8.7 MB | **8.56 ms** | 14.9 ms |
-| prose, 5 MB (entities, CDATA, comments) | 5.78 ms | **5.36 ms** |
-| deep, 5000 levels | **247 µs** | 433 µs |
+Bold marks the fastest tree. Parsing alone, the compact DOM against xeno's DOM is 5.01 vs
+6.87 µs, 8.56 vs 14.9 ms, 5.78 vs 5.36 ms and 247 vs 433 µs. `xml` took over 120 s on prose.
 
-**Parse, then visit every element and attribute** (with `childElements`
-for the compact DOM, which like xeno's and hexml's `children` lists
-elements only). fast-xml's ordinary DOM is forced completely instead:
+**Not equal work.** xeno and hexml skip entity and character references, attribute and
+line-end normalisation, character and name checks, and DTDs (hexml much of the syntax too).
+xeno's `validate`, which only checks that tags balance, beats fast-xml's SAX: 2.84 µs,
+5.43 ms, 1.71 ms and 111 µs. `xml-conduit` and `xml` are complete parsers, like fast-xml.
 
-| input | fast-xml DOM | fast-xml compact | xeno DOM | hexml |
-|---|---|---|---|---|
-| small, 4 KB | **6.00 µs** | 6.09 µs | 8.70 µs | 7.07 µs |
-| records, 8.7 MB | 19.8 ms | **10.9 ms** | 18.8 ms | 13.0 ms |
-| prose, 5 MB | 13.1 ms | **5.88 ms** | 6.86 ms | 6.19 ms |
-| deep, 5000 levels | 501 µs | **398 µs** | 604 µs | 549 µs |
-
-**Event parsers:**
-
-| input | fast-xml SAX (count elements) | xeno SAX (`validate`) |
-|---|---|---|
-| small, 4 KB | 4.99 µs | **2.84 µs** |
-| records, 8.7 MB | 9.38 ms | **5.43 ms** |
-| prose, 5 MB | 6.49 ms | **1.71 ms** |
-| deep, 5000 levels | 374 µs | **111 µs** |
-
-The complete parser `xml-conduit` took 145 µs, 446 ms, 414 ms and 15.2 ms
-on the same four inputs in the same run, so it is left out of the tables. `xml` was slower
-still in an earlier run, at over 120 s on prose.
-
-**Not equal work.** xeno and hexml do not decode entity or character
-references, normalise attributes or line endings, or check characters or
-names. hexml also skips much of the syntax, and neither knows anything about
-DTDs. xeno's `validate` checks only that tags balance. That is why it beats
-fast-xml's SAX, which does all of the checking. `xml-conduit` and `xml` are
-complete parsers, like fast-xml.
-
-On large documents the ordinary DOM pays for garbage collection of its
-heap-allocated tree. The compact DOM avoids that the same way xeno does,
-with a flat array of offsets. Text with references is decoded straight into
-a side buffer, without intermediate chunks.
-
-### How
-
-* Hand-written scanning primitives on flatparse's internal `Addr#`
-  representation: a 256-entry byte-class table embedded as a primitive string
-  literal, and a SWAR loop that tests character data 8 bytes at a time.
-* UTF-8 is validated once, up front, with `bytestring`'s SIMD validator. The
-  name scanner can then decode multi-byte characters without checking them.
-* Fast paths everywhere: text without `&` or CR, and attribute values without
-  `&` or whitespace, are returned as slices of the input. Lists of chunks are
-  only built on the slow path.
-* Strict, unpacked tree (`StrictData` plus `UNPACK`ed `ByteString` fields),
-  built in document order by recursion: no reversed accumulators and no
-  thunks in the hot loops.
+**How it is fast:** scanning on flatparse's `Addr#` with a byte-class table and an
+8-bytes-at-a-time SWAR loop; UTF-8 validated once with `bytestring`'s SIMD validator; plain
+text and attributes returned as slices of the input; a strict, unpacked DOM; and a compact
+DOM that is one flat array the garbage collector need not trace.
 
 ## Module overview
 
@@ -279,7 +318,10 @@ a side buffer, without intermediate chunks.
 | `Text.XML.Fast.SAX` | `Handler`, `fold`, `foldWith`, `foldElements` |
 | `Text.XML.Fast.SAX.IO` | the same with callbacks in IO, and `forEachElement` |
 | `Text.XML.Fast.File` | `mapFile`: a file mapped into memory, for huge documents |
+| `Text.XML.Fast.Stream` | incremental parsing of chunked input: `Event`, `newParser`, `newSelectingParser`, `feed`, `endOfInput`, `foldLazy`, `foldHandle`, `foldChunks` |
 | `Text.XML.Fast.Namespace` | `QName`, `resolve`, `resolveWith`, `resolveElement` |
+| `Text.XML.Fast.Conduit` | (package `fast-xml-conduit`) `events`, `elements` |
+| `Text.XML.Fast.Streamly` | (package `fast-xml-streamly`) `events`, `elements` |
 
 ## License
 

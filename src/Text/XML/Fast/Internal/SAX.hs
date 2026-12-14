@@ -8,6 +8,7 @@ module Text.XML.Fast.Internal.SAX (
     noEvents,
     ignoring,
     document,
+    textRun,
 ) where
 
 import Data.ByteString qualified as B
@@ -66,6 +67,10 @@ ignoring run =
 
 document :: forall st s. Events (ParserT st Env PErr) s -> s -> ParserT st Env PErr s
 document ev s0 = do
+    let Grammar element _ = grammar ev
+        miscs !s [] = pure s
+        miscs !s (MiscComment c : rest) = evComment ev s c >>= \s' -> miscs s' rest
+        miscs !s (MiscInstruction i : rest) = evInstruction ev s i >>= \s' -> miscs s' rest
     (pro, env) <- prolog
     !s1 <- evProlog ev s0 pro
     !s2 <- miscs s1 (prologBefore pro ++ prologAfter pro)
@@ -74,11 +79,30 @@ document ev s0 = do
         !s3 <- element 0 s2
         epi <- documentEnd
         miscs s3 epi
-  where
-    miscs !s [] = pure s
-    miscs !s (MiscComment c : rest) = evComment ev s c >>= \s' -> miscs s' rest
-    miscs !s (MiscInstruction i : rest) = evInstruction ev s i >>= \s' -> miscs s' rest
+{-# INLINE document #-}
 
+{- | A run of character data and references (no @<@) that is all of the
+input, in content whose children are at depth @depth@: the streaming
+parser hands each such run to this, as its own buffer. Entities with
+markup are expanded as in 'document'.
+-}
+textRun :: forall st s. Events (ParserT st Env PErr) s -> Int -> s -> ParserT st Env PErr s
+textRun ev depth s = let Grammar _ content = grammar ev in content depth True s []
+{-# INLINE textRun #-}
+
+-- | The two mutually recursive loops of the grammar.
+data Grammar st s
+    = Grammar
+        (Int -> s -> ParserT st Env PErr s)
+        (Int -> Bool -> s -> [B.ByteString] -> ParserT st Env PErr s)
+
+{- | The loops, for these events. Inlined into each front end, so that the
+loops are specialised to its events: as top-level functions taking the
+events as an argument, they were much slower.
+-}
+grammar :: forall st s. Events (ParserT st Env PErr) s -> Grammar st s
+grammar ev = Grammar element content
+  where
     -- after @<@: an element at depth @depth@
     element :: Int -> s -> ParserT st Env PErr s
     element depth s = do
@@ -159,4 +183,4 @@ document ev s0 = do
             (env', n') <- enterEntity ename txt
             r <- evRunEntity ev (p <* entityEnd) env' n' txt
             entityResult ename r
-{-# INLINE document #-}
+{-# INLINE grammar #-}

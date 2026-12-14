@@ -1,4 +1,4 @@
-packages: .
+packages: . fast-xml-conduit fast-xml-streamly
 tests: True
 benchmarks: True
 

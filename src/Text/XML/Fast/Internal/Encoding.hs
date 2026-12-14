@@ -4,19 +4,28 @@ module Text.XML.Fast.Internal.Encoding (
     toUtf8,
     Origin (..),
     inputOffset,
+
+    -- * Streams
+    Codec (..),
+    detect,
+    decodeChunk,
+    flushCarry,
+    inputLength,
+    countChars,
 ) where
 
 import Control.Monad (guard)
-import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Data.Bits (complement, popCount, shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Internal qualified as BI
 import Data.ByteString.Unsafe qualified as BU
 import Data.Char (toLower)
 import Data.Text.Encoding qualified as TE
-import Data.Word (Word8)
+import Data.Word (Word64, Word8)
+import Foreign.ForeignPtr (withForeignPtr)
 import Foreign.Ptr (Ptr)
-import Foreign.Storable (pokeByteOff)
+import Foreign.Storable (peekByteOff, pokeByteOff)
 
 import Text.XML.Fast.Internal.Monad (Env, initialEnv, mkError)
 import Text.XML.Fast.Types (ParseOptions, XmlError (..))
@@ -72,7 +81,7 @@ toUtf8 bs
         Just enc
             | enc `elem` utf8Names -> from (Utf8From 0) $ utf8 0 bs
             | enc `elem` asciiNames -> from (Utf8From 0) $ ascii bs
-            | enc `elem` ["iso-8859-1", "iso_8859-1", "latin1", "latin-1", "l1", "iso-ir-100", "cp819"] ->
+            | enc `elem` latin1Names ->
                 if B.all (< 0x80) bs
                     then Right (bs, Utf8From 0)
                     else Right (TE.encodeUtf8 (TE.decodeLatin1 bs), Latin1From)
@@ -81,10 +90,6 @@ toUtf8 bs
             | otherwise -> atStart ("unsupported encoding: " ++ BC.unpack enc)
   where
     from origin = fmap (\b -> (b, origin))
-    utf8Names = ["utf-8", "utf8"]
-    asciiNames = ["us-ascii", "ascii"]
-    utf16LE = ["utf-16", "utf-16le", "ucs-2"]
-    utf16BE = ["utf-16", "utf-16be", "ucs-2"]
     atStart msg = Left (mkError bs 0 msg)
     -- the encoding found from the first bytes must agree with the declared
     -- one (§4.3.3, Appendix F)
@@ -190,3 +195,178 @@ declaredEncoding bs = do
             _ -> Nothing
     isAsciiLower c = c >= 'a' && c <= 'z'
     isSp c = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+
+utf8Names, asciiNames, latin1Names, utf16LE, utf16BE :: [B.ByteString]
+utf8Names = ["utf-8", "utf8"]
+asciiNames = ["us-ascii", "ascii"]
+latin1Names = ["iso-8859-1", "iso_8859-1", "latin1", "latin-1", "l1", "iso-ir-100", "cp819"]
+utf16LE = ["utf-16", "utf-16le", "ucs-2"]
+utf16BE = ["utf-16", "utf-16be", "ucs-2"]
+
+--------------------------------------------------------------------------------
+-- Streams
+
+-- | How a stream is decoded to UTF-8.
+data Codec
+    = CodecUtf8
+    | -- | UTF-8 that must be ASCII (declared US-ASCII)
+      CodecAscii
+    | CodecLatin1
+    | -- | UTF-16, big-endian if set
+      CodecUtf16 Bool
+
+{- | Choose the codec of a stream from its first bytes (up to the end of an
+XML declaration, if it has one), by the rules of 'toUtf8'. Returns the
+length of the byte order mark too.
+-}
+detect :: B.ByteString -> Either XmlError (Int, Codec)
+detect bs
+    | B.isPrefixOf "\xEF\xBB\xBF" bs =
+        (3,) <$> case declaredEncoding (B.drop 3 bs) of
+            Just enc
+                | enc `elem` asciiNames -> Right CodecAscii
+                | enc `notElem` utf8Names -> atStart ("byte order mark contradicts declared encoding " ++ BC.unpack enc)
+            _ -> Right CodecUtf8
+    | B.isPrefixOf "\xFF\xFE" bs = (2,) <$> utf16 False utf16LE (B.drop 2 bs)
+    | B.isPrefixOf "\xFE\xFF" bs = (2,) <$> utf16 True utf16BE (B.drop 2 bs)
+    | B.isPrefixOf "\x00\x3C\x00\x3F" bs = (0,) <$> utf16 True utf16BE bs
+    | B.isPrefixOf "\x3C\x00\x3F\x00" bs = (0,) <$> utf16 False utf16LE bs
+    | otherwise =
+        (0,) <$> case declaredEncoding bs of
+            Nothing -> Right CodecUtf8
+            Just enc
+                | enc `elem` utf8Names -> Right CodecUtf8
+                | enc `elem` asciiNames -> Right CodecAscii
+                | enc `elem` latin1Names -> Right CodecLatin1
+                | enc `elem` utf16LE -> atStart "document declares UTF-16 but has no byte order mark"
+                | otherwise -> atStart ("unsupported encoding: " ++ BC.unpack enc)
+  where
+    atStart msg = Left (mkError B.empty 0 msg)
+    -- the declared encoding must agree with the byte order (an error in the
+    -- prefix decoded here is found again, and reported, when decoding)
+    utf16 be names b =
+        let m = min 4096 (B.length b) .&. complement 1
+         in case utf16ToUtf8 be 0 (B.take m b) of
+                Right txt
+                    | Just enc <- declaredEncoding txt
+                    , enc `notElem` names ->
+                        atStart ("byte order or encoding contradicts declared encoding " ++ BC.unpack enc)
+                _ -> Right (CodecUtf16 be)
+
+{- | Decode the next chunk of a stream, after the bytes carried over from
+the previous one (a character split between the two), which start at
+offset @off@ in the input. Returns the UTF-8 decoded and what to carry
+over to the next chunk; or, at invalid input, the UTF-8 decoded before
+it, its offset in the input, and the message.
+-}
+decodeChunk ::
+    Codec -> Int -> B.ByteString -> B.ByteString -> Either (B.ByteString, Int, String) ([B.ByteString], B.ByteString)
+decodeChunk codec off carry chunk = case codec of
+    CodecUtf8 -> utf8Chunk off carry chunk
+    CodecAscii -> case B.findIndex (>= 0x80) chunk of
+        Nothing -> Right ([chunk], B.empty)
+        Just i -> Left (B.take i chunk, off + i, "non-ASCII byte in a document declared US-ASCII")
+    CodecLatin1
+        | B.all (< 0x80) chunk -> Right ([chunk], B.empty)
+        | otherwise -> Right ([TE.encodeUtf8 (TE.decodeLatin1 chunk)], B.empty)
+    CodecUtf16 be ->
+        let joined = carry <> chunk
+            n = B.length joined
+            even' = n .&. complement 1
+            -- a high surrogate waits for the low one in the next chunk
+            m
+                | even' >= 2 && highSurrogate (B.drop (even' - 2) joined) = even' - 2
+                | otherwise = even'
+            body = B.take m joined
+         in case utf16ToUtf8 be 0 body of
+                Right out -> Right ([out], B.drop m joined)
+                Left e ->
+                    let i = errorOffset e
+                        before = either (const B.empty) id (utf16ToUtf8 be 0 (B.take i body))
+                     in Left (before, off + i, errorMessage e)
+      where
+        highSurrogate u =
+            let hi = BU.unsafeIndex u (if be then 0 else 1)
+             in hi >= 0xD8 && hi <= 0xDB
+
+-- | At the end of a stream: the error for the bytes carried over, if any.
+flushCarry :: Codec -> Int -> B.ByteString -> Maybe (Int, String)
+flushCarry codec off carry
+    | B.null carry = Nothing
+    | otherwise = Just case codec of
+        CodecUtf16 _
+            | B.length carry == 1 -> (off, "invalid UTF-16 input: odd number of bytes")
+            | otherwise -> (off, "invalid UTF-16 input: unpaired surrogate")
+        _ -> (off, "invalid UTF-8 byte sequence")
+
+{- | UTF-8: validate the chunk, except for a character split at its end,
+carried over; first complete the character carried over from before.
+-}
+utf8Chunk :: Int -> B.ByteString -> B.ByteString -> Either (B.ByteString, Int, String) ([B.ByteString], B.ByteString)
+utf8Chunk off carry chunk
+    | B.null carry = body off [] chunk
+    | otherwise =
+        let k = min (seqLength (BU.unsafeHead carry) - B.length carry) (B.length chunk)
+            c = carry <> B.take k chunk
+         in if B.length c < seqLength (BU.unsafeHead c)
+                then Right ([], c)
+                else
+                    if B.isValidUtf8 c
+                        then body (off + B.length c) [c] (B.drop k chunk)
+                        else Left (B.empty, off, invalid)
+  where
+    invalid = "invalid UTF-8 byte sequence"
+    body o done b =
+        let m = completeLength b
+            valid = B.take m b
+         in if B.isValidUtf8 valid
+                then Right (reverse (valid : done), B.drop m b)
+                else
+                    let (i, _) = TE.validateUtf8Chunk valid
+                     in Left (B.concat (reverse (B.take i valid : done)), o + i, invalid)
+
+-- | The length of the sequence a UTF-8 lead byte starts (1 for a bad one).
+seqLength :: Word8 -> Int
+seqLength w
+    | w < 0xC0 = 1
+    | w < 0xE0 = 2
+    | w < 0xF0 = 3
+    | w < 0xF8 = 4
+    | otherwise = 1
+
+-- | The length of the part of a chunk that does not end in a split character.
+completeLength :: B.ByteString -> Int
+completeLength b = go (n - 1)
+  where
+    n = B.length b
+    go j
+        | j < 0 || j < n - 3 = n
+        | w .&. 0xC0 == 0x80 = go (j - 1)
+        | seqLength w > n - j = j
+        | otherwise = n
+      where
+        w = BU.unsafeIndex b j
+
+-- | The bytes of the input that this UTF-8, decoded from it, came from.
+inputLength :: Codec -> B.ByteString -> Int
+inputLength codec b = case codec of
+    CodecUtf8 -> B.length b
+    CodecAscii -> B.length b
+    CodecLatin1 -> countChars b
+    CodecUtf16 _ -> 2 * countChars b + 2 * B.foldl' (\k w -> if w >= 0xF0 then k + 1 else k) 0 b
+
+-- | The characters in valid UTF-8: the bytes that are not continuation bytes.
+countChars :: B.ByteString -> Int
+countChars (BI.BS fp len) = BI.accursedUnutterablePerformIO $ withForeignPtr fp \p ->
+    let go :: Int -> Int -> IO Int
+        go !i !cont
+            | i + 8 <= len = do
+                w <- peekByteOff p i :: IO Word64
+                -- a continuation byte has its top bit set and the next clear
+                let c = popCount (w .&. complement (w `shiftL` 1) .&. 0x8080808080808080)
+                go (i + 8) (cont + c)
+            | i < len = do
+                w <- peekByteOff p i :: IO Word8
+                go (i + 1) (if w .&. 0xC0 == 0x80 then cont + 1 else cont)
+            | otherwise = pure (len - cont)
+     in go 0 0

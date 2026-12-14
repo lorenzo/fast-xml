@@ -1,0 +1,239 @@
+{- | Tests of the incremental parser ("Text.XML.Fast.Stream"): however the
+input is cut into chunks, it must report what "Text.XML.Fast.SAX" reports
+for the whole input.
+-}
+module Incremental (incrementalTests) where
+
+import Control.Monad (forM_, unless)
+import Data.Bits (shiftR, xor)
+import Data.ByteString qualified as B
+import Data.ByteString.Char8 qualified as BC
+import Data.ByteString.Lazy qualified as BL
+import Data.List (isSuffixOf, sort)
+import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
+import System.FilePath ((</>))
+import System.IO (IOMode (..), withBinaryFile)
+import System.Timeout (timeout)
+import Test.Tasty
+import Test.Tasty.HUnit
+
+import Text.XML.Fast
+import Text.XML.Fast.SAX qualified as SAX
+import Text.XML.Fast.Stream
+
+-- | The events of the whole input, from the SAX fold.
+saxEvents :: ParseOptions -> B.ByteString -> Either XmlError [Event]
+saxEvents opts = fmap reverse . SAX.foldWith opts h []
+  where
+    h =
+        SAX.Handler
+            { SAX.onStartElement = \es n as -> EventStart n as : es
+            , SAX.onEndElement = \es n -> EventEnd n : es
+            , SAX.onText = \es t -> EventText t : es
+            , SAX.onCData = \es t -> EventCData t : es
+            , SAX.onComment = \es t -> EventComment t : es
+            , SAX.onInstruction = \es i -> EventInstruction i : es
+            , SAX.onProlog = \es p -> EventProlog p : es
+            }
+
+-- | The events of the input fed in these chunks, and the error if any.
+streamEvents :: Parser -> [B.ByteString] -> ([Event], Maybe XmlError)
+streamEvents = go []
+  where
+    go acc p [] = let (evs, r) = endOfInput p in (concat (reverse (evs : acc)), r)
+    go acc p (c : cs) = case feed p c of
+        (evs, Right p') -> go (evs : acc) p' cs
+        (evs, Left e) -> (concat (reverse (evs : acc)), Just e)
+
+-- | Cut the input into chunks of these sizes, cycling through them.
+chunksOf :: [Int] -> B.ByteString -> [B.ByteString]
+chunksOf sizes0 = go (cycle sizes0)
+  where
+    go (k : ks) b
+        | B.null b = []
+        | otherwise = B.take k b : go ks (B.drop k b)
+    go [] b = [b]
+
+-- | A deterministic pseudo-random stream (xorshift).
+randoms :: Int -> [Int]
+randoms seed = drop 1 (iterate next (seed * 2654435761 + 1))
+  where
+    next x0 =
+        let x1 = x0 `xor` (x0 * 8192)
+            x2 = x1 `xor` (x1 `shiftR` 7)
+            x3 = x2 `xor` (x2 * 131072)
+         in x3 `mod` 2147483647
+
+-- | Ways to cut an input of @n@ bytes: whole, in single bytes (if short), at random.
+splits :: Int -> Int -> [(String, [Int])]
+splits seed n =
+    [("whole", [max 1 n])]
+        ++ [("bytes", [1]) | n <= 2048]
+        ++ [("random small", map (\r -> 1 + r `mod` 7) (take 64 (randoms seed)))]
+        ++ [("random", map (\r -> 1 + r `mod` 97) (take 64 (randoms (seed + 1))))]
+
+-- | Check that every way of cutting @input@ gives what the SAX fold gives.
+agrees :: String -> ParseOptions -> Int -> B.ByteString -> Assertion
+agrees what opts seed input = forM_ (splits seed (B.length input)) \(how, sizes) -> do
+    let expected = saxEvents opts input
+        (evs, err) = streamEvents (newParser opts) (chunksOf sizes input)
+        label = what ++ " (" ++ how ++ ")"
+    case (expected, err) of
+        (Right es, Nothing) -> unless (evs == es) (assertFailure (label ++ ": events differ"))
+        (Right _, Just e) -> assertFailure (label ++ ": rejected: " ++ renderError e)
+        (Left e, Nothing) -> assertFailure (label ++ ": accepted, but SAX says " ++ renderError e)
+        (Left _, Just _) -> pure ()
+
+-- | The selected elements must be those of 'SAX.foldElements'.
+selectionAgrees :: String -> B.ByteString -> Assertion
+selectionAgrees what input = forM_ (splits 7 (B.length input)) \(how, sizes) -> do
+    let sel d _ = d == 1
+        expected = reverse <$> SAX.foldElements sel (flip (:)) [] input
+        (evs, err) = streamEvents (newSelectingParser defaultParseOptions sel) (chunksOf sizes input)
+        got = [e | EventElement e <- evs]
+    case (expected, err) of
+        (Right es, Nothing) -> unless (got == es) (assertFailure (what ++ " (" ++ how ++ "): elements differ"))
+        (Left _, Just _) -> pure ()
+        (Right _, Just e) -> assertFailure (what ++ " (" ++ how ++ "): rejected: " ++ renderError e)
+        (Left e, Nothing) -> assertFailure (what ++ " (" ++ how ++ "): accepted, but SAX says " ++ renderError e)
+
+xmlFiles :: FilePath -> IO [FilePath]
+xmlFiles dir = do
+    entries <- map (dir </>) . sort <$> listDirectory dir
+    subdirs <- filterMIO doesDirectoryExist entries
+    here <- filterMIO doesFileExist [e | e <- entries, ".xml" `isSuffixOf` e]
+    rest <- concat <$> mapM xmlFiles subdirs
+    pure (sort here ++ rest)
+  where
+    filterMIO f = fmap concat . mapM (\x -> f x >>= \b -> pure [x | b])
+
+-- | The same error, wherever the input is cut.
+sameError :: B.ByteString -> Assertion
+sameError input = do
+    let Left expected = saxEvents defaultParseOptions input
+    forM_ (splits 3 (B.length input)) \(how, sizes) ->
+        case streamEvents (newParser defaultParseOptions) (chunksOf sizes input) of
+            (_, Just e) -> assertEqual (show input ++ " (" ++ how ++ ")") expected e
+            (_, Nothing) -> assertFailure (show input ++ " (" ++ how ++ "): accepted")
+
+within :: Int -> IO a -> IO a
+within secs act = timeout (secs * 1000000) act >>= maybe (assertFailure "too slow") pure
+
+incrementalTests :: IO TestTree
+incrementalTests = do
+    let root = "test/xmlts/xmlconf"
+    present <- doesDirectoryExist root
+    files <- if present then xmlFiles root else pure []
+    pure $
+        testGroup
+            "incremental parser"
+            [ if null files
+                then testCase "W3C files (skipped: run scripts/fetch-xmlts.sh)" (pure ())
+                else testCase "W3C files, cut every way, give the events of the SAX fold" $
+                    forM_ (zip [1 ..] files) \(k, f) -> do
+                        bs <- B.readFile f
+                        agrees f defaultParseOptions k bs
+                        -- a cut copy must not be accepted when SAX rejects it
+                        forM_ [B.length bs `div` 3, B.length bs `div` 2] \c ->
+                            agrees (f ++ " cut at " ++ show c) defaultParseOptions k (B.take c bs)
+            , if null files
+                then testCase "W3C files, selecting (skipped)" (pure ())
+                else testCase "W3C files: selected elements are those of foldElements" $
+                    forM_ files \f -> B.readFile f >>= selectionAgrees f
+            , testCase "documents with entities, defaults and every kind of markup" $
+                forM_
+                    [ "<?xml version='1.0'?><!-- c --><?pi x?><!DOCTYPE a [<!ENTITY e '<b>x</b>&amp;y'><!ATTLIST b z CDATA 'q'>]><?pi2?><a>t&e;u<![CDATA[<c>]]>&#x10000;\r\n<b/></a><!-- end --> "
+                    , "<a xmlns='u' b=\"1\" c='&lt;2&gt;'>\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80</a>"
+                    , "\xEF\xBB\xBF<a>bom</a>"
+                    , "<a>" <> B.concat (replicate 200 "<b x='1'>text &amp; more</b>") <> "</a>"
+                    ]
+                    \doc -> agrees (show doc) defaultParseOptions 1 doc >> selectionAgrees (show doc) doc
+            , testCase "UTF-16 and ISO-8859-1 input" $
+                forM_
+                    [ utf16 False "\xFEFF<?xml version='1.0' encoding='UTF-16'?><a b='\x20AC'>x\x1F600y</a>"
+                    , utf16 True "\xFEFF<a>\x1F600\x1F600</a>"
+                    , "<?xml version='1.0' encoding='ISO-8859-1'?><a>caf\xE9</a>"
+                    , "<?xml version='1.0' encoding='US-ASCII'?><a>ascii</a>"
+                    ]
+                    \doc -> agrees (show doc) defaultParseOptions 2 doc
+            , testCase "the error is the same wherever the input is cut" $
+                mapM_
+                    sameError
+                    [ "<a>\n  <b>\n    text</c>\n</a>"
+                    , "<a>\r\n<b x='1' x='2'/></a>"
+                    , "<a>&undeclared;</a>"
+                    , "<a>x</a>trailing"
+                    , "<a>\xC3\xA9\n\xC3\xA9 <b></a>"
+                    , "<a>unclosed"
+                    , ""
+                    , "  "
+                    , "<a><!-- unterminated </a>"
+                    ]
+            , testCase "invalid encoding: offset, line and column" $ do
+                let doc = "<a>\n\xC3\xA9\xC3\xA9\xFF</a>"
+                forM_ (splits 5 (B.length doc)) \(how, sizes) ->
+                    case streamEvents (newParser defaultParseOptions) (chunksOf sizes doc) of
+                        (_, Just e) -> (errorOffset e, errorLine e, errorColumn e, how) @?= (8, 2, 3, how)
+                        _ -> assertFailure "accepted"
+            , testCase "an error late in a long document: offset, line and column" $ do
+                let body = B.concat (replicate 5000 "<r a='1'>\xC3\xA9text</r>\n")
+                    doc = "<root>\n" <> body <> "<r>\xC3\xA9</x></root>"
+                    Left expected = saxEvents defaultParseOptions doc
+                forM_ [[1000], [4093], [65536], [7, 13, 1]] \sizes ->
+                    case streamEvents (newParser defaultParseOptions) (chunksOf sizes doc) of
+                        (_, Just e) -> e @?= expected
+                        _ -> assertFailure "accepted"
+            , testCase "a long text node arriving in small chunks is parsed in linear time" $ do
+                let doc = "<a>" <> BC.replicate 8000000 'x' <> "</a>"
+                (evs, err) <- within 20 (pure $! forceEvents (streamEvents (newParser defaultParseOptions) (chunksOf [1000] doc)))
+                err @?= Nothing
+                -- prolog, start, text or comment, end
+                evs @?= 4
+            , testCase "a long comment and attribute arriving in small chunks" $ do
+                let doc = "<a b='" <> BC.replicate 3000000 'v' <> "'><!--" <> BC.replicate 3000000 'c' <> "--></a>"
+                (evs, err) <- within 20 (pure $! forceEvents (streamEvents (newParser defaultParseOptions) (chunksOf [512] doc)))
+                err @?= Nothing
+                -- prolog, start, text or comment, end
+                evs @?= 4
+            , testCase "the expansion limit grows with the input read" $ do
+                -- 2000 bytes of expansion in a 600-byte document: within 5 per
+                -- byte of the whole, not of the first chunk
+                let doc = "<!DOCTYPE a [<!ENTITY e '" <> BC.replicate 100 'x' <> "'>]><a>" <> B.concat (replicate 20 "&e;") <> "</a>" <> BC.replicate 300 ' '
+                    opts = defaultParseOptions{optEntityExpansionLimit = 0}
+                fst (streamEvents (newParser opts) [doc]) /= [] @? "no events"
+                snd (streamEvents (newParser opts) [doc]) @?= Nothing
+                -- 10 times the document is too much
+                let big = "<!DOCTYPE a [<!ENTITY e '" <> BC.replicate 1000 'x' <> "'>]><a>&e;&e;&e;&e;&e;&e;&e;&e;</a>"
+                fmap errorMessage (snd (streamEvents (newParser opts) (chunksOf [64] big)))
+                    @?= Just "entity expansion limit exceeded"
+            , testCase "foldLazy and foldHandle" $ do
+                let doc = "<a>" <> B.concat (replicate 1000 "<b>x</b>") <> "</a>"
+                    count n (EventStart _ _) = n + 1
+                    count n _ = n
+                foldLazy (newParser defaultParseOptions) count (0 :: Int) (BL.fromChunks (chunksOf [100] doc)) @?= Right 1001
+                let path = "dist-newstyle/incremental-test.xml"
+                B.writeFile path doc
+                r <- withBinaryFile path ReadMode (foldHandle (newParser defaultParseOptions) (\n e -> pure (count n e)) (0 :: Int))
+                r @?= Right 1001
+            , testCase "events come as the input arrives" $ do
+                let (evs1, Right p1) = feed (newParser defaultParseOptions) "<a><b>x</b>"
+                    (evs2, Right p2) = feed p1 "<c/>"
+                    (evs3, Right p3) = feed p2 "</a>"
+                -- prolog, start a, start b, text, end b
+                length evs1 @?= 5
+                length evs2 @?= 2
+                evs3 @?= [EventEnd "a"]
+                endOfInput p3 @?= ([], Nothing)
+            ]
+
+forceEvents :: ([Event], Maybe XmlError) -> (Int, Maybe XmlError)
+forceEvents (evs, r) = let !n = length evs in (n, r)
+
+-- | Text encoded as UTF-16.
+utf16 :: Bool -> String -> B.ByteString
+utf16 be = B.pack . concatMap unit . concatMap units
+  where
+    units c
+        | fromEnum c < 0x10000 = [fromEnum c]
+        | otherwise = let v = fromEnum c - 0x10000 in [0xD800 + v `div` 0x400, 0xDC00 + v `mod` 0x400]
+    unit u = let hi = fromIntegral (u `div` 256); lo = fromIntegral (u `mod` 256) in if be then [hi, lo] else [lo, hi]

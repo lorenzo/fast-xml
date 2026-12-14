@@ -102,7 +102,7 @@ is in memory, however long the document.
 total :: ByteString -> Either XmlError Double
 total = foldElements (\\depth n -> depth == 1 && n == "item") add 0
   where
-    add acc e = acc + maybe 0 (read . BC.unpack) (lookupAttr "price" e)
+    add acc e = acc + maybe 0 (read . BC.unpack) (attr "price" e)
 @
 -}
 

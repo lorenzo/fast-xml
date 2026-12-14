@@ -33,6 +33,7 @@ module Text.XML.Fast.Types (
 ) where
 
 import Control.DeepSeq (NFData (..))
+import Control.Exception (Exception (..))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Unsafe qualified as BU
@@ -211,6 +212,10 @@ data XmlError = XmlError
 
 renderError :: XmlError -> String
 renderError (XmlError _ l c m) = show l ++ ":" ++ show c ++ ": " ++ m
+
+-- | Thrown by the streaming adapters (@fast-xml-conduit@, @fast-xml-streamly@).
+instance Exception XmlError where
+    displayException = renderError
 
 data ParseOptions = ParseOptions
     { optEntityExpansionLimit :: Int

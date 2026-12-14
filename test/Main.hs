@@ -23,6 +23,7 @@ import Text.XML.Fast.SAX qualified as SAX
 
 import Conformance (conformanceTests)
 import Fuzz (fuzzTests)
+import Incremental (incrementalTests)
 import Patterns (patternTests)
 import Review (reviewTests)
 import Streaming (streamingTests)
@@ -31,6 +32,7 @@ main :: IO ()
 main = do
     conf <- conformanceTests
     fuzz <- fuzzTests
+    incr <- incrementalTests
     -- A hang fails its test after a minute (unless --timeout says otherwise)
     -- instead of stopping the run. A loop that never allocates can only be
     -- interrupted in the check-bounds build, which adds yield points (see
@@ -50,6 +52,7 @@ main = do
             , compact
             , patternTests
             , streamingTests
+            , incr
             , ownership
             , regressions
             , reviewTests

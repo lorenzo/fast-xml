@@ -56,7 +56,7 @@ it is truncated, reading the missing part stops the program with a bus
 error (SIGBUS), which cannot be caught.
 
 Something that is not a regular file (a pipe, a terminal) is read into
-memory with 'B.hGetContents', as it cannot be mapped. On Windows, every
+memory with 'B.readFile', as it cannot be mapped. On Windows, every
 file is read with 'B.readFile'.
 -}
 mapFile :: FilePath -> IO B.ByteString

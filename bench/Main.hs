@@ -10,6 +10,7 @@ import Text.XML qualified as Conduit
 import Text.XML.Fast qualified as Fast
 import Text.XML.Fast.Compact qualified as Compact
 import Text.XML.Fast.SAX qualified as FastSAX
+import Text.XML.Fast.Stream qualified as Stream
 import Text.XML.Hexml qualified as Hexml
 import Text.XML.Light qualified as Light
 import Xeno.DOM qualified as XenoDOM
@@ -148,6 +149,8 @@ suite name input withLight =
         , bench "xeno DOM (no walk)" $ whnf (either (const False) (const True) . XenoDOM.parse) input
         , bench "fast-xml SAX (count elements)" $
             nf (FastSAX.fold FastSAX.defaultHandler{FastSAX.onStartElement = \n _ _ -> n + 1} (0 :: Int)) input
+        , bench "fast-xml stream (count elements, 64 KB chunks)" $
+            nf (Stream.foldLazy (Stream.newParser Fast.defaultParseOptions) countStart (0 :: Int)) chunked
         , bench "xeno DOM" $ nf (fmap Forced . XenoDOM.parse) input
         , bench "xeno SAX (validate)" $ nf XenoSAX.validate input
         , bench "hexml" $ nf (fmap Forced . Hexml.parse) input
@@ -155,6 +158,13 @@ suite name input withLight =
         ]
             ++ [bench "xml (xml-light)" $ nf (fmap lightSize . Light.parseXMLDoc) input | withLight]
   where
+    -- the input as it would arrive from a handle
+    chunked = BL.fromChunks (chunks input)
+    chunks b
+        | B.null b = []
+        | otherwise = B.copy (B.take 65536 b) : chunks (B.drop 65536 b)
+    countStart n (Stream.EventStart _ _) = n + 1
+    countStart n _ = n
     !parsedOnce = either (error . Fast.renderError) id (Compact.parse input)
 
 -- | Force an xml-light tree completely.

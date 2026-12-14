@@ -11,7 +11,8 @@ description:
   * zero-copy DOM: names, attribute values and text are slices of the input
     unless they need decoding;
   * a SAX-style fold interface for streaming over a document without building
-    a tree;
+    a tree, and an incremental parser for input that arrives in chunks
+    (with conduit and streamly adapters in separate packages);
   * full well-formedness checking (UTF-8 validity, legal characters, names,
     tag matching, unique attributes, comment and CDATA rules);
   * entity handling: predefined and character references, internal general
@@ -68,6 +69,7 @@ library
     Text.XML.Fast.Query
     Text.XML.Fast.Compact
     Text.XML.Fast.File
+    Text.XML.Fast.Stream
   other-modules:
     Text.XML.Fast.Internal.Tables
     Text.XML.Fast.Internal.Prim
@@ -99,7 +101,7 @@ test-suite fast-xml-test
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    Conformance, Fuzz, Patterns, Review, Streaming
+  other-modules:    Conformance, Fuzz, Incremental, Patterns, Review, Streaming
   ghc-options:      -threaded -Wno-incomplete-uni-patterns -Wno-incomplete-patterns
   build-depends:
       base
