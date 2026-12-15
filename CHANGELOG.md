@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0.1
 
 * Builds with GHC's wasm32-wasi backend. The text scan now uses 64-bit
   words on 32-bit targets too: before, on wasm32, it checked 4 bytes and
