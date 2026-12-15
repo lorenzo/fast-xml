@@ -112,7 +112,8 @@ library
     , primitive        >= 0.8 && < 0.10
     , template-haskell >= 2.20 && < 2.26
     , text             >= 2.0 && < 2.2
-  if !os(windows)
+  -- not on WASI, where 'Text.XML.Fast.File.mapFile' reads the file instead
+  if !os(windows) && !os(wasi) && !arch(wasm32)
     build-depends:  unix >= 2.8 && < 2.9
   if flag(check-bounds)
     ghc-options:    -fcheck-prim-bounds -fno-omit-yields
@@ -123,7 +124,10 @@ test-suite fast-xml-test
   hs-source-dirs:   test
   main-is:          Main.hs
   other-modules:    Conformance, ExtraEntities, Fuzz, Incremental, Patterns, Review, Streaming
-  ghc-options:      -threaded -Wno-incomplete-uni-patterns -Wno-incomplete-patterns
+  ghc-options:      -Wno-incomplete-uni-patterns -Wno-incomplete-patterns
+  -- WASI has no threaded runtime
+  if !arch(wasm32)
+    ghc-options:    -threaded
   build-depends:
       base < 5
     , bytestring

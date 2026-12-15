@@ -34,7 +34,11 @@ module Text.XML.Fast.File (
 
 import Data.ByteString qualified as B
 
-#if !defined(mingw32_HOST_OS)
+#if defined(mingw32_HOST_OS) || defined(wasm32_HOST_ARCH)
+#define READ_FILE
+#endif
+
+#if !defined(READ_FILE)
 import Control.Exception (bracket)
 import Control.Monad (void, when)
 import Data.ByteString.Internal qualified as BI
@@ -56,11 +60,11 @@ it is truncated, reading the missing part stops the program with a bus
 error (SIGBUS), which cannot be caught.
 
 Something that is not a regular file (a pipe, a terminal) is read into
-memory with 'B.readFile', as it cannot be mapped. On Windows, every
-file is read with 'B.readFile'.
+memory with 'B.readFile', as it cannot be mapped. On Windows and WASI,
+every file is read with 'B.readFile'.
 -}
 mapFile :: FilePath -> IO B.ByteString
-#if defined(mingw32_HOST_OS)
+#if defined(READ_FILE)
 mapFile = B.readFile
 #else
 mapFile path =

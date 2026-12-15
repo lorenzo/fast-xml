@@ -35,7 +35,8 @@ import Text.XML.Fast
 import Text.XML.Fast.Compact qualified as C
 import Text.XML.Fast.SAX qualified as SAX
 
-#if defined(mingw32_HOST_OS)
+#if defined(mingw32_HOST_OS) || defined(wasm32_HOST_ARCH)
+-- no guard pages: Windows needs VirtualProtect, and WASI has no memory protection
 
 fuzzTests :: IO TestTree
 fuzzTests = pure (testGroup "guard page" [])

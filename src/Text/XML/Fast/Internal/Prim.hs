@@ -27,7 +27,7 @@ import Data.Bits ((.&.))
 import Data.Word (Word8)
 import FlatParse.Stateful (ParserT (..), pattern OK#)
 import GHC.Exts
-import GHC.Word (Word8 (..))
+import GHC.Word (Word64 (..), Word8 (..))
 import Language.Haskell.TH (litE, stringPrimL)
 
 import Text.XML.Fast.Internal.Tables
@@ -65,23 +65,29 @@ none of those; otherwise its bytes are classified one by one with the table
 -}
 skipWide :: Word8 -> Word8 -> Word8 -> Word8 -> ParserT st r e ()
 skipWide (W8# m') (W8# b1) (W8# b2) (W8# b3) = ParserT \_fp !_r eob s0 n st ->
+    -- 64-bit words even where 'Word#' is 32 bits (wasm32)
     let !m = word8ToWord# m'
-        ones = 0x0101010101010101##
-        highs = 0x8080808080808080##
-        hasZero x = and# (and# (minusWord# x ones) (not# x)) highs
-        bcast b = timesWord# ones b
-        !s1 = bcast (word8ToWord# b1)
-        !s2 = bcast (word8ToWord# b2)
-        !s3 = bcast (word8ToWord# b3)
-        ef = bcast 0xEF##
-        below20 x = and# (and# (minusWord# x (bcast 0x20##)) (not# x)) highs
+        !(W64# ones) = 0x0101010101010101
+        !(W64# highs) = 0x8080808080808080
+        zero = wordToWord64# 0##
+        hasZero x = and64# (and64# (subWord64# x ones) (not64# x)) highs
+        bcast b = timesWord64# ones (wordToWord64# (word8ToWord# b))
+        !s1 = bcast b1
+        !s2 = bcast b2
+        !s3 = bcast b3
+        !(W64# ef) = 0xEFEFEFEFEFEFEFEF
+        !(W64# twenties) = 0x2020202020202020
+        below20 x = and64# (and64# (subWord64# x twenties) (not64# x)) highs
         wide s = case 8# <=# minusAddr# eob s of
             1# ->
-                let x = word64ToWord# (indexWord64OffAddr# s 0#)
-                 in case or#
-                        (or# (hasZero (xor# x s1)) (hasZero (xor# x s2)))
-                        (or# (or# (hasZero (xor# x s3)) (hasZero (xor# x ef))) (below20 x)) of
-                        0## -> wide (plusAddr# s 8#)
+                let x = indexWord64OffAddr# s 0#
+                 in case eqWord64#
+                        ( or64#
+                            (or64# (hasZero (xor64# x s1)) (hasZero (xor64# x s2)))
+                            (or64# (or64# (hasZero (xor64# x s3)) (hasZero (xor64# x ef))) (below20 x))
+                        )
+                        zero of
+                        1# -> wide (plusAddr# s 8#)
                         _ -> narrow s (plusAddr# s 8#)
             _ -> narrow s eob
         -- classify bytes in [s, lim) individually

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+* Builds with GHC's wasm32-wasi backend. The text scan now uses 64-bit
+  words on 32-bit targets too: before, on wasm32, it checked 4 bytes and
+  skipped 8, missing markup and references. On 64-bit machines the
+  compiled code is unchanged.
+* `Text.XML.Fast.File.mapFile` reads the file with `B.readFile` on WASI,
+  as on Windows, and the `unix` dependency is left out there.
+
 ## 0.2.0.0
 
 * New `ParseOptions` field `optExtraEntities`: replacement text for
