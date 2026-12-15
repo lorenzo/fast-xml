@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE TemplateHaskell #-}
 
@@ -32,6 +33,8 @@ import Language.Haskell.TH (litE, stringPrimL)
 
 import Text.XML.Fast.Internal.Tables
 
+#include "MachDeps.h"
+
 -- | Class bits of a byte.
 byteClass :: Word8 -> Word8
 byteClass (W8# w) = W8# (indexWord8OffAddr# $(litE (stringPrimL stopTable)) (word2Int# (word8ToWord# w)))
@@ -60,52 +63,76 @@ skipUntilClass (W8# m') = ParserT \_fp !_r eob s0 n st ->
 {- | 'skipUntilClass', eight bytes at a time (SWAR). @skipWide m b1 b2 b3@
 stops at the bytes of class @m@, which must be among @b1@, @b2@, @b3@,
 @0xEF@ and the bytes below 0x20. A word is skipped whole when it contains
-none of those; otherwise its bytes are classified one by one with the table
-(which lets TAB and LF through where the class does). Never fails.
+none of those. Otherwise the first of them in the word is found from the
+test's result (the lowest flagged byte is exact: the tests only flag
+false bytes above a true one) and classified with the table, which lets
+TAB and LF through where the class does; the scan goes on after it. The
+last few bytes, fewer than a word, are classified one by one. Never fails.
 -}
 skipWide :: Word8 -> Word8 -> Word8 -> Word8 -> ParserT st r e ()
 skipWide (W8# m') (W8# b1) (W8# b2) (W8# b3) = ParserT \_fp !_r eob s0 n st ->
-    -- 64-bit words even where 'Word#' is 32 bits (wasm32)
+    -- 64-bit words even where 'Word#' is 32 bits (wasm32). The constants
+    -- are passed to the loop rather than used as literals, which the code
+    -- generator would build again in every iteration.
     let !m = word8ToWord# m'
-        !(W64# ones) = 0x0101010101010101
-        !(W64# highs) = 0x8080808080808080
+        !(W64# ones0) = 0x0101010101010101
+        !(W64# highs0) = 0x8080808080808080
         zero = wordToWord64# 0##
-        hasZero x = and64# (and64# (subWord64# x ones) (not64# x)) highs
-        bcast b = timesWord64# ones (wordToWord64# (word8ToWord# b))
-        !s1 = bcast b1
-        !s2 = bcast b2
-        !s3 = bcast b3
-        !(W64# ef) = 0xEFEFEFEFEFEFEFEF
-        !(W64# twenties) = 0x2020202020202020
-        below20 x = and64# (and64# (subWord64# x twenties) (not64# x)) highs
-        wide s = case 8# <=# minusAddr# eob s of
+        bcast b = timesWord64# ones0 (wordToWord64# (word8ToWord# b))
+        !(W64# ef0) = 0xEFEFEFEFEFEFEFEF
+        !(W64# twenties0) = 0x2020202020202020
+        start s = wide ones0 highs0 (bcast b1) (bcast b2) (bcast b3) ef0 twenties0 s
+        wide ones highs s1 s2 s3 ef twenties s = case 8# <=# minusAddr# eob s of
             1# ->
-                let x = indexWord64OffAddr# s 0#
-                 in case eqWord64#
-                        ( or64#
+                let x = loadWord s
+                    hasZero y = and64# (and64# (subWord64# y ones) (not64# y)) highs
+                    hits =
+                        or64#
                             (or64# (hasZero (xor64# x s1)) (hasZero (xor64# x s2)))
-                            (or64# (or64# (hasZero (xor64# x s3)) (hasZero (xor64# x ef))) (below20 x))
-                        )
-                        zero of
-                        1# -> wide (plusAddr# s 8#)
-                        _ -> narrow s (plusAddr# s 8#)
-            _ -> narrow s eob
-        -- classify bytes in [s, lim) individually
-        narrow s lim = case eqAddr# s lim of
-            1# -> case eqAddr# s eob of
-                1# -> OK# st () s n
-                _ -> wide s
+                            ( or64#
+                                (or64# (hasZero (xor64# x s3)) (hasZero (xor64# x ef)))
+                                (and64# (and64# (subWord64# x twenties) (not64# x)) highs)
+                            )
+                 in case eqWord64# hits zero of
+                        1# -> wide ones highs s1 s2 s3 ef twenties (plusAddr# s 8#)
+                        _ -> candidate (plusAddr# s (firstFlagged hits))
+            _ -> narrow s
+        -- a byte the word test flagged: a stop byte, or one the class lets through
+        candidate p = case and# (classAt p) m of
+            0## -> start (plusAddr# p 1#)
+            _ -> OK# st () p n
+        -- classify the bytes left, fewer than a word, individually
+        narrow s = case eqAddr# s eob of
+            1# -> OK# st () s n
             _ -> case and# (classAt s) m of
-                0## -> narrow (plusAddr# s 1#) lim
+                0## -> narrow (plusAddr# s 1#)
                 _ -> OK# st () s n
      in -- a stop byte right away (typically the '<' of markup right after markup):
         -- answer from the table without loading a word
         case eqAddr# s0 eob of
             1# -> OK# st () s0 n
             _ -> case and# (classAt s0) m of
-                0## -> wide s0
+                0## -> start s0
                 _ -> OK# st () s0 n
 {-# INLINE skipWide #-}
+
+{- | The offset of the lowest-addressed byte whose high bit is set in
+@hits@ (which is not zero), for a word read with 'loadWord'.
+-}
+firstFlagged :: Word64# -> Int#
+firstFlagged hits = word2Int# (uncheckedShiftRL# (ctz64# hits) 3#)
+{-# INLINE firstFlagged #-}
+
+{- | Eight bytes from memory, the first in the low byte (on a big-endian
+machine too), so that borrows in the word tests run towards later bytes.
+-}
+loadWord :: Addr# -> Word64#
+#if defined(WORDS_BIGENDIAN)
+loadWord s = byteSwap64# (indexWord64OffAddr# s 0#)
+#else
+loadWord s = indexWord64OffAddr# s 0#
+#endif
+{-# INLINE loadWord #-}
 
 -- | Character data: stops at @<@, @&@, @]@, CR, 0xEF and illegal controls.
 skipCharData :: ParserT st r e ()
