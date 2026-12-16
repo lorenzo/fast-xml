@@ -56,6 +56,7 @@ import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
 import Data.ByteString.Unsafe qualified as BU
+import Data.List qualified as List
 import FlatParse.Stateful (Result (..), local, runParser)
 import FlatParse.Stateful qualified as FP
 import System.IO (Handle)
@@ -401,7 +402,7 @@ run f s0 atEnd p0 = loop (pPhase p0) env0 (pCount p0) 0 s0
                         -- the byte after the root's @<@ must be here, to know it is one
                         | j < len || atEnd ->
                             let misc = map miscEvent (prologBefore pro ++ prologAfter pro)
-                             in loop (PContent [] 0) env' count' (j - 1) (foldl' f (f acc (EventProlog pro)) misc)
+                             in loop (PContent [] 0) env' count' (j - 1) (List.foldl' f (f acc (EventProlog pro)) misc)
                     Bad e -> failWith acc e
                     _ -> stop phase env count i acc
         PContent stack depth ->

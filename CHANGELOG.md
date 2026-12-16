@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0.2
+
+* Build with GHC 9.6 and 9.8: `Text.XML.Fast.Stream` used `foldl'` from
+  the Prelude, which only exports it from base 4.20 (GHC 9.10).
+
 ## 0.2.0.1
 
 * Builds with GHC's wasm32-wasi backend. The text scan now uses 64-bit

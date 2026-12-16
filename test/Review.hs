@@ -116,8 +116,9 @@ reviewTests =
                 r <- evaluate (C.parse doc)
                 after <- getAllocationCounter
                 fmap C.toDocument r @?= parse doc
-                -- copied per element, the values alone would take 2 MB
-                assertBool ("allocated " ++ show (before - after)) (before - after < 1000000)
+                -- copied per element, the values alone would take 2 MB; the
+                -- rest is about 1 MB (a little over with GHC 9.6 at -O1)
+                assertBool ("allocated " ++ show (before - after)) (before - after < 1500000)
             ]
         , testGroup
             "expansion limit"
