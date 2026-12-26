@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0.4
 
 * `Text.XML.Fast.Stream` is faster: in 64 KB chunks it now takes about 1.1
   times as long as SAX when every string is read, down from 1.3 to 1.4. The

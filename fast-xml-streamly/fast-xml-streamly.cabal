@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               fast-xml-streamly
-version:            0.1.0.0
+version:            0.1.0.1
 synopsis:           Streamly interface to the fast-xml streaming parser
 description:
   Parse XML from a streamly stream of 'ByteString' chunks into events or
