@@ -57,9 +57,9 @@ import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
 import Data.ByteString.Unsafe qualified as BU
-import Data.Foldable (foldlM)
 import Data.Functor ((<&>))
 import Data.Functor.Identity (Identity (..))
+import Data.Maybe (isNothing)
 import FlatParse.Common.Parser (IOMode, PureMode)
 import FlatParse.Stateful (ParserT, Result (..), local, runParser, runParserIO)
 import FlatParse.Stateful qualified as FP
@@ -260,9 +260,12 @@ endOfInputWith f s0 p = runIdentity (endOfInputIn pureMode (\s e -> Identity (f 
 
 -- | 'endOfInputWith', for a function that runs in @m@.
 endOfInputIn :: (Monad m) => Mode st m -> (s -> Event -> m s) -> s -> Parser -> m (s, Maybe XmlError)
-endOfInputIn mode f s0 p0 = case decode True p0 of
-    (p, Just e) -> run mode f s0 False p <&> fmap (Just . either id (const e))
-    (p, Nothing) -> run mode f s0 True p <&> fmap (either Just (const Nothing))
+endOfInputIn mode f s0 p0 = do
+    -- after a decoding error, only what decoded before it is parsed: an
+    -- error in that comes first
+    let (p, decodingError) = decode True p0
+    (s, r) <- run mode f s0 (isNothing decodingError) p
+    pure (s, either Just (const decodingError) r)
 {-# INLINE endOfInputIn #-}
 
 {- | Choose the codec once enough of the start has arrived (or the input
@@ -457,7 +460,7 @@ run mode f s0 atEnd p0 = loop (pPhase p0) env0 (pCount p0) 0 s0
                         -- the byte after the root's @<@ must be here, to know it is one
                         | j < len || atEnd ->
                             let misc = map miscEvent (prologBefore pro ++ prologAfter pro)
-                             in foldlM f acc (EventProlog pro : misc) >>= loop (PContent Root 0) env' count' (j - 1)
+                             in foldEvents f acc (EventProlog pro : misc) >>= loop (PContent Root 0) env' count' (j - 1)
                     Bad e -> failWith acc e
                     _ -> stop phase env count i acc
         PContent stack depth ->
@@ -593,23 +596,26 @@ contentLoop emit atEnd sel stack0 depth0 s0 = loop stack0 depth0 0 s0
         FP.setPos (FP.Pos start) >> FP.put n0 >> suspend stack depth fresh acc
 
     -- an error in the markup or text that started at @start@: one near the
-    -- end of the buffer may be due to the input ending there
-    broken (FP.Pos !start) !n0 !stack !depth !fresh !acc e@(PErr pos _)
+    -- end of the buffer may be due to the input ending there. If it is not,
+    -- the events @evs@ (most recent first) come before it.
+    broken (FP.Pos !start) !n0 !stack !depth !fresh !acc evs e@(PErr pos _)
         | not atEnd && pos <= margin = rewind (FP.Pos start) n0 stack depth fresh acc
-        | otherwise = pure (Failed acc e)
+        | otherwise = foldEvents emit acc (reverse evs) >>= \acc' -> pure (Failed acc' e)
     {-# NOINLINE broken #-}
 
-    -- One step of parsing the markup or text that started at @start@, and
-    -- what follows it. Going straight on, rather than returning what was
-    -- found, saves building a result for every tag. If the step fails, all
-    -- of that markup or text is undone: position, expansion count, events.
-    attempt :: FP.Pos -> Int -> Open -> Int -> Int -> s -> Attempt st s a
-    attempt start@(FP.Pos here) n0 stack depth fresh acc p k =
+    -- One step @p@ of parsing the markup or text that started at @start@,
+    -- and what follows it, @k@. Going straight on, rather than returning
+    -- what was found, saves building a result for every tag. @p@ must not
+    -- emit events, as it may be run again once there is more input: @k@ may,
+    -- once the markup or text is known to be complete. The events found in
+    -- the text so far are @evs@.
+    attempt :: FP.Pos -> Int -> Open -> Int -> Int -> s -> [Event] -> Attempt st s a
+    attempt start@(FP.Pos here) n0 stack depth fresh acc evs p k =
         FP.withAnyResult
             p
             k
-            (broken start n0 stack depth fresh acc (PErr here "malformed document"))
-            (broken start n0 stack depth fresh acc)
+            (broken start n0 stack depth fresh acc evs (PErr here "malformed document"))
+            (broken start n0 stack depth fresh acc evs)
     {-# INLINE attempt #-}
 
     -- at a @<@
@@ -618,7 +624,7 @@ contentLoop emit atEnd sel stack0 depth0 s0 = loop stack0 depth0 0 s0
         start <- FP.getPos
         n0 <- FP.get
         let try :: forall a. Attempt st s a
-            try p k = attempt start n0 stack depth fresh acc p k
+            try p k = attempt start n0 stack depth fresh acc [] p k
             {-# INLINE try #-}
         c1 <- peekByteAt 1
         case c1 of
@@ -646,33 +652,33 @@ contentLoop emit atEnd sel stack0 depth0 s0 = loop stack0 depth0 0 s0
     text !stack !depth !fresh !acc = do
         start <- FP.getPos
         n0 <- FP.get
-        let try :: forall a. Attempt st s a
-            try p k = attempt start n0 stack depth fresh acc p k
+        let try :: forall a. [Event] -> Attempt st s a
+            try evs p k = attempt start n0 stack depth fresh acc evs p k
             {-# INLINE try #-}
             -- after the events @evs@ and the pieces of text @chunks@, both
             -- most recent first
-            go evs chunks = try charData \t -> do
+            go evs chunks = try evs charData \t -> do
                 c <- peekByte
                 more evs (if B.null t then chunks else t : chunks) c
             more !evs !chunks !c = case c of
                 0x3C -> emitRun evs chunks >>= markup stack depth fresh
-                0x26 -> try reference \case
+                0x26 -> try evs reference \case
                     RefCode code -> go evs (encodeChar code : chunks)
-                    RefEntity n -> try (lookupGeneral n) \(txt, simple) ->
+                    RefEntity n -> try evs (lookupGeneral n) \(txt, simple) ->
                         if simple
-                            then try (countExpansion (B.length txt)) \_ ->
+                            then try evs (countExpansion (B.length txt)) \_ ->
                                 go evs (if B.null txt then chunks else txt : chunks)
-                            else try (withMarkup n txt (addText evs chunks)) \evs' -> go evs' []
-                0x0D -> try lineEnd \lf -> go evs (encodeChar lf : chunks)
+                            else try evs (withMarkup n txt (addText evs chunks)) \evs' -> go evs' []
+                0x0D -> try evs lineEnd \lf -> go evs (encodeChar lf : chunks)
                 _
                     | c < 0 ->
                         if atEnd
                             then emitRun evs chunks >>= loop stack depth fresh
                             else rewind start n0 stack depth fresh acc
-                    | otherwise -> try (failAt "illegal character in content") pure
+                    | otherwise -> try evs (failAt "illegal character in content") pure
             emitRun [] [] = pure acc
             emitRun [] chunks = emit acc (EventText (joinText chunks))
-            emitRun evs chunks = foldlM emit acc (reverse (addText evs chunks))
+            emitRun evs chunks = foldEvents emit acc (reverse (addText evs chunks))
             addText evs [] = evs
             addText evs chunks = EventText (joinText chunks) : evs
             joinText [t] = t
@@ -682,7 +688,7 @@ contentLoop emit atEnd sel stack0 depth0 s0 = loop stack0 depth0 0 s0
                 (env', n') <- enterEntity n txt
                 entityResult n (runParser (entityEvents sel depth evs <* entityEnd) env' n' txt)
         -- most runs are one piece, up to the markup after it: no list then
-        try charData \t -> do
+        try [] charData \t -> do
             c <- peekByte
             if c == 0x3C && not (B.null t)
                 then emit acc (EventText t) >>= markup stack depth fresh
@@ -707,14 +713,20 @@ foldChunks p0 next f = go p0
         if B.null chunk
             then do
                 let (evs, r) = endOfInput p
-                s' <- foldEvents s evs
+                s' <- foldEvents f s evs
                 pure (maybe (Right s') Left r)
             else do
                 let (evs, r) = feed p chunk
-                s' <- foldEvents s evs
+                s' <- foldEvents f s evs
                 either (pure . Left) (`go` s') r
-    foldEvents !s [] = pure s
-    foldEvents !s (e : es) = f s e >>= \s' -> foldEvents s' es
+
+-- | Fold over these events, forcing the state after each one.
+foldEvents :: (Monad m) => (s -> Event -> m s) -> s -> [Event] -> m s
+foldEvents f = go
+  where
+    go !s [] = pure s
+    go !s (e : es) = f s e >>= \s' -> go s' es
+{-# INLINE foldEvents #-}
 
 -- | Fold over the events of a lazy 'BL.ByteString', one chunk at a time.
 foldLazy :: Parser -> (s -> Event -> s) -> s -> BL.ByteString -> Either XmlError s
@@ -731,14 +743,16 @@ foldLazy p0 f s0 input0 = go p0 s0 (BL.toChunks input0)
 as the parser reaches each event.
 -}
 foldHandle :: Parser -> (s -> Event -> IO s) -> s -> Handle -> IO (Either XmlError s)
-foldHandle p0 f s0 h = go p0 s0
+-- without the handle on the left, so that this is inlined also where it is
+-- not given yet, as in @withBinaryFile path ReadMode (foldHandle p f s)@
+foldHandle p0 f s0 = go p0 s0
   where
-    go p !s = do
+    go p !s h = do
         chunk <- B.hGetSome h chunkSize
         if B.null chunk
             then endOfInputIn ioMode f s p <&> \(s', r) -> maybe (Right s') Left r
             else
                 feedIn ioMode f s p chunk >>= \case
-                    (s', Right p') -> go p' s'
+                    (s', Right p') -> go p' s' h
                     (_, Left e) -> pure (Left e)
 {-# INLINE foldHandle #-}

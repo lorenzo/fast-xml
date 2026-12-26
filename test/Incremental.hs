@@ -4,6 +4,7 @@ for the whole input.
 -}
 module Incremental (incrementalTests) where
 
+import Control.Exception (ErrorCall (..), throw, try)
 import Control.Monad (forM_, unless)
 import Data.Bits (shiftR, xor)
 import Data.ByteString qualified as B
@@ -293,6 +294,20 @@ incrementalTests = do
                     -- in one chunk, and far enough from its end to be reported at once
                     forM_ ["</r>", BC.replicate 100000 ' ' <> "</r>"] \end ->
                         assertEqual (show text) (events ["<r><a/>"]) (events ["<r><a/>" <> text <> end])
+            , testCase "the events of an entity before an error in the same text come first" $ do
+                let doc = "<!DOCTYPE r [<!ENTITY m 'x<i/>'>]><r>&m;y&no;</r>"
+                    end = drop 1 . fst . streamEvents (newParser defaultParseOptions)
+                forM_ [[B.length doc], [1], [40, 3]] \sizes ->
+                    end (chunksOf sizes doc) @?= [EventStart "r" [], EventText "x", EventStart "i" [], EventEnd "i"]
+            , testCase "the state is forced after every event" $ do
+                -- the next event drops the state without looking at it
+                let bad isBad doc = do
+                        r <- withTempFile doc \path ->
+                            withBinaryFile path ReadMode \h ->
+                                try (foldHandle (newParser defaultParseOptions) (\_ e -> pure (if isBad e then throw (ErrorCall "forced") else ())) () h)
+                        r @?= Left (ErrorCall "forced")
+                bad (\case EventProlog _ -> True; _ -> False) "<!--c--><r/>"
+                bad (== EventText "x") "<!DOCTYPE r [<!ENTITY m 'x<i/>'>]><r>&m;y</r>"
             , testCase "large chunks that end inside markup and text" $ do
                 -- records of varying length, to move the ends of the chunks
                 -- through the markup; some have an attribute, text and a

@@ -8,6 +8,10 @@
   new chunk is no longer copied to join it to what the last one left over.
 * `foldHandle` takes about half the time: the function runs in the parser
   as it reaches each event, instead of on a list of the events of a chunk.
+* `Text.XML.Fast.SAX.IO.fold` is about three times as fast, as fast as the
+  pure fold: the parser was not specialised to the callbacks.
+* A stream reports the events of an entity that come before an error later
+  in the same run of text, as `Text.XML.Fast.SAX.IO` does.
 
 ## 0.2.0.3
 

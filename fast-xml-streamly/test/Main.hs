@@ -1,7 +1,11 @@
+{-# LANGUAGE BlockArguments #-}
+
 module Main (main) where
 
 import Control.Exception (try)
+import Control.Monad (forM_)
 import Data.ByteString qualified as B
+import Data.IORef (modifyIORef, newIORef, readIORef)
 import Streamly.Data.Fold qualified as Fold
 import Streamly.Data.Stream qualified as Stream
 import Test.Tasty
@@ -39,11 +43,14 @@ main =
                 es <- Stream.toList (elements (\d _ -> d == 1) (Stream.fromList (chunks 13 doc)))
                 map elementName es @?= replicate 300 "item"
             , testCase "an error is thrown after the events before it" $ do
-                r <- try (Stream.toList (events (Stream.fromList (chunks 5 "<a><b/></c>"))))
-                case r of
-                    Left e -> errorMessage e @?= "mismatched end tag: expected </a>, found </c>"
-                    Right evs -> assertFailure ("accepted: " ++ show evs)
-            , testCase "events go down the stream before the end is checked" $ do
-                n <- Stream.fold Fold.length (Stream.take 3 (events (Stream.fromList ["<a><b/>"])))
-                n @?= 3
+                -- cut small, and with the error in the same chunk
+                forM_ [chunks 5 "<a><b/></c>", ["<a><b/></c>"]] \input -> do
+                    ref <- newIORef []
+                    r <- try (Stream.fold (Fold.drainMapM (\e -> modifyIORef ref (e :))) (events (Stream.fromList input)))
+                    either errorMessage (const "accepted") r @?= "mismatched end tag: expected </a>, found </c>"
+                    evs <- reverse <$> readIORef ref
+                    drop 1 evs @?= [EventStart "a" [], EventStart "b" [], EventEnd "b"]
+            , testCase "a consumer that stops early sees no error, and asks for no more input" $ do
+                evs <- Stream.toList (Stream.take 3 (events (Stream.fromList ["", "<r/>!"] `Stream.append` Stream.fromEffect (assertFailure "asked for more input"))))
+                drop 1 evs @?= [EventStart "r" [], EventEnd "r"]
             ]

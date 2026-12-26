@@ -64,6 +64,9 @@ ignoring run =
         , evSubtree = \s _ -> pure s
         , evRunEntity = run
         }
+-- so that the record is known where the callbacks are: otherwise the grammar
+-- cannot be specialised to them
+{-# INLINE ignoring #-}
 
 document :: forall st s. Events (ParserT st Env PErr) s -> s -> ParserT st Env PErr s
 document ev s0 = do

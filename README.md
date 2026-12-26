@@ -180,9 +180,9 @@ On a 6.6 GB file of 40 million records, with the heap under 50 KB each time:
 
 | | time |
 |---|---|
-| `SAX.fold` | 9.1 s |
-| `SAXIO.fold` | 33 s |
-| `SAXIO.forEachElement` (each record as an `Element`) | 13 s |
+| `SAX.fold` | 9.6 s |
+| `SAXIO.fold` | 9.3 s |
+| `SAXIO.forEachElement` (each record as an `Element`) | 11 s |
 
 * Callbacks run during the parse, so they may already have run for the start of a document
   that turns out to be malformed later. Throw an exception from a callback to stop early.
@@ -256,7 +256,7 @@ time:
 |---|---|
 | `foldLazy` over a lazily read file | 9.6 s |
 | `foldLazy`, each record as an `Element` | 11 s |
-| `foldHandle` (callbacks in IO) | 9.6 s |
+| `foldHandle` (callbacks in IO) | 9.5 s |
 
 Time relative to SAX over the whole input, on the [benchmark](#performance) documents, streaming
 in 64 KB chunks with `foldLazy`:
@@ -264,7 +264,7 @@ in 64 KB chunks with `foldLazy`:
 | document | every string read | only elements counted |
 |---|---|---|
 | records | 1.1x | 1.1x |
-| prose | 1.1x | 1.5x |
+| prose | 1.1x | 1.4x |
 | deeply nested | 0.8x | 0.8x |
 
 SAX is further ahead on prose when the text is ignored: it then skips joining the pieces of
@@ -290,7 +290,8 @@ Caveats:
   check the encoding of the whole input first, while the stream reports whichever problem
   comes first. On the W3C test files, mutated, both reject the same inputs, and 99.5% of the
   errors are identical.
-* The entity expansion limit grows with the input read so far, not with the whole input.
+* The entity expansion limit grows with the input read so far, not with the whole input. The
+  adapters' `events` reads each chunk in pieces of 16 KB.
 * A UTF-16 or ISO-8859-1 stream is transcoded chunk by chunk, so it needs no more memory than
   UTF-8.
 

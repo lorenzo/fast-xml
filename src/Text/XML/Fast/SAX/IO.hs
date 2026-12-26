@@ -75,10 +75,14 @@ defaultHandler =
 -- | Run the callbacks on the events of a document, with 'defaultParseOptions'.
 fold :: Handler s -> s -> B.ByteString -> IO (Either XmlError s)
 fold = foldWith defaultParseOptions
+{-# INLINE fold #-}
 
 -- | 'fold' with the given options.
 foldWith :: ParseOptions -> Handler s -> s -> B.ByteString -> IO (Either XmlError s)
-foldWith opts h s0 = run opts (events h) s0
+-- a lambda, so that this is inlined (and the parser specialised to the
+-- callbacks) also where the input is not given yet: three times as fast
+foldWith opts h s0 = \input -> run opts (events h) s0 input
+{-# INLINE foldWith #-}
 
 events :: Handler s -> Events (ParserIO Env PErr) s
 events h =
@@ -91,6 +95,7 @@ events h =
         , evInstruction = \s i -> liftIO (onInstruction h s i)
         , evProlog = \s p -> liftIO (onProlog h s p)
         }
+{-# INLINE events #-}
 
 {- | Run an action on each selected element, parsed into an 'Element', as
 'Text.XML.Fast.SAX.foldElements' does: the function gets the depth of an
@@ -110,8 +115,10 @@ forEachElementWith opts select act =
 -- | Ignore every event, in IO.
 ioEvents :: Events (ParserIO Env PErr) s
 ioEvents = ignoring \p env n txt -> liftIO (runParserIO p env n txt)
+{-# INLINE ioEvents #-}
 
 run :: ParseOptions -> Events (ParserIO Env PErr) s -> s -> B.ByteString -> IO (Either XmlError s)
 run opts ev s0 input = case prepare opts input of
     Left err -> pure (Left err)
     Right (env, bytes, fix) -> either (Left . fix) Right <$> runTopIO (document ev s0) env bytes
+{-# INLINE run #-}
