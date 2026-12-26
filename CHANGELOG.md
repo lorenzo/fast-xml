@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0.0
 
 * Breaking: the texts in `optExtraEntities` have the type `EntityText`,
   made from `Text` with `entityText`, so that they are always valid UTF-8.
