@@ -176,9 +176,13 @@ main = do
     store order = print (attr "id" order)  -- one <order> element, with everything inside it
 ```
 
-On a 6.7 GB file of 40 million records, the heap stayed under 50 KB with each of these. The
-pure SAX fold took 19 s, `SAXIO.fold` 22 s, and `forEachElement` (building each record as an
-`Element`) 31 s.
+On a 6.6 GB file of 40 million records, with the heap under 50 KB each time:
+
+| | time |
+|---|---|
+| `SAX.fold` | 9.1 s |
+| `SAXIO.fold` | 33 s |
+| `SAXIO.forEachElement` (each record as an `Element`) | 13 s |
 
 * Callbacks run during the parse, so they may already have run for the start of a document
   that turns out to be malformed later. Throw an exception from a callback to stop early.
@@ -245,16 +249,39 @@ With streamly: `elements sel :: Stream m ByteString -> Stream m Element`, the sa
 
 ### Stream numbers and caveats
 
-* On the 6.7 GB file above, read as a stream, memory stayed under 15 MB (heap under 700 KB)
-  in each case. With version 0.2.0.3, `foldLazy` over a lazily read file took 23 s for every event, and 18 s
-  selecting the 40 million records as `Element`s. `foldHandle` (callbacks in IO) took 28 s.
-* On the benchmark documents below, streaming in 64 KB chunks and reading every string takes
-  about 1.1 times as long as SAX over the whole input (0.8 times on the deeply nested one).
-  If you ignore the text, SAX can be further ahead (1.5 times on the prose document): it then
-  skips joining the pieces of text around references, which a stream always does.
-* Through the adapters, on a 91 MB file of 600,000 records: every event took 131 ms with
-  `foldLazy`, 223 ms through streamly and 299 ms through conduit (SAX took 145 ms). Selecting
-  the records took about 170 ms with either.
+On the 6.6 GB file above, read as a stream, with memory under 15 MB (heap under 130 KB) each
+time:
+
+| | time |
+|---|---|
+| `foldLazy` over a lazily read file | 9.6 s |
+| `foldLazy`, each record as an `Element` | 11 s |
+| `foldHandle` (callbacks in IO) | 9.6 s |
+
+Time relative to SAX over the whole input, on the [benchmark](#performance) documents, streaming
+in 64 KB chunks with `foldLazy`:
+
+| document | every string read | only elements counted |
+|---|---|---|
+| records | 1.1x | 1.1x |
+| prose | 1.1x | 1.5x |
+| deeply nested | 0.8x | 0.8x |
+
+SAX is further ahead on prose when the text is ignored: it then skips joining the pieces of
+text around references, which a stream always does.
+
+In absolute terms, with the adapters too, on a 91 MB file of 600,000 records:
+
+| | every event | records as `Element`s |
+|---|---|---|
+| `foldLazy` | 131 ms | 157 ms |
+| `foldHandle` (callbacks in IO) | 132 ms | |
+| streamly | 193 ms | 169 ms |
+| conduit | 234 ms | 172 ms |
+| SAX, whole input | 140 ms | |
+
+Caveats:
+
 * Events are reported before the rest of the document is checked, and their strings share
   the input's buffers: the first two huge-file caveats apply.
 * A malformed piece of markup near the end of the input received so far is reported once

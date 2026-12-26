@@ -9,6 +9,7 @@ import Data.Bits (shiftR, xor)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (isSuffixOf, sort)
 import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
 import System.FilePath ((</>))
@@ -218,6 +219,27 @@ incrementalTests = do
                 r <- withTempFile doc \path ->
                     withBinaryFile path ReadMode (foldHandle (newParser defaultParseOptions) (\n e -> pure (count n e)) (0 :: Int))
                 r @?= Right 1001
+            , testCase "foldHandle runs the function once for each event, in order" $ do
+                -- the chunks end in runs of text with markup from entities,
+                -- which are then parsed again
+                let run = B.concat (replicate 100 "text &m; more &amp; &#65;")
+                    doc = "<!DOCTYPE r [<!ENTITY m 'x<i a=\"1\">y</i><!--c-->z'>]><r>" <> B.concat (replicate 200 (run <> "<b/>")) <> "</r>"
+                    logged input = do
+                        ref <- newIORef []
+                        r <- withTempFile input \path ->
+                            withBinaryFile path ReadMode (foldHandle (newParser defaultParseOptions) (\() e -> modifyIORef' ref (e :)) ())
+                        evs <- reverse <$> readIORef ref
+                        pure (evs, either Just (const Nothing) r)
+                    direct input = streamEvents (newParser defaultParseOptions) (chunksOf [chunkSize] input)
+                (evs, err) <- logged doc
+                err @?= Nothing
+                assertBool "events differ" (Right evs == saxEvents defaultParseOptions doc)
+                forM_ ["<bad></r>", "text &m; &no; text</r>"] \end -> do
+                    let bad = B.dropEnd 4 doc <> end
+                    (evs', err') <- logged bad
+                    err' @?= snd (direct bad)
+                    assertBool "a parse error" (err' /= Nothing)
+                    assertBool "events before the error differ" (evs' == fst (direct bad))
             , testCase "an end tag with a name longer than the margin, cut anywhere" $ do
                 let nm = BC.replicate 200000 'n'
                     doc = "<r><" <> nm <> ">x</" <> nm <> "></r>"

@@ -29,6 +29,12 @@ main =
                 let (direct, Right p) = feed (newParser defaultParseOptions) doc
                     (rest, Nothing) = endOfInput p
                 evs @?= direct ++ rest
+            , testCase "events of chunks longer than the pieces they are parsed in" $ do
+                let long = "<r>" <> B.concat (replicate 5000 "<item n='1'>x &amp; \xC3\xA9</item>\n") <> "</r>"
+                    (direct, Right p) = feed (newParser defaultParseOptions) long
+                    (rest, Nothing) = endOfInput p
+                evs <- Stream.toList (events (Stream.fromList (chunks 50001 long)))
+                assertBool "events differ" (evs == direct ++ rest)
             , testCase "elements" $ do
                 es <- Stream.toList (elements (\d _ -> d == 1) (Stream.fromList (chunks 13 doc)))
                 map elementName es @?= replicate 300 "item"

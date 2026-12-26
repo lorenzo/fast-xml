@@ -42,7 +42,9 @@ module Text.XML.Fast.Conduit (
 
 import Control.Monad.Catch (MonadThrow, throwM)
 import Data.ByteString qualified as B
-import Data.Conduit (ConduitT, await, yield)
+import Data.Conduit (await)
+import Data.Conduit.Internal (ConduitT (..), Pipe (HaveOutput))
+import Data.List qualified as List
 
 import Text.XML.Fast.Stream
 import Text.XML.Fast.Types (Element, ParseOptions, XmlError (..), defaultParseOptions)
@@ -59,10 +61,17 @@ eventsWith = go
   where
     go p =
         await >>= \case
-            Nothing -> case endOfInput p of
-                (evs, r) -> mapM_ yield evs >> maybe (pure ()) throwM r
-            Just chunk -> case feed p chunk of
-                (evs, r) -> mapM_ yield evs >> either throwM go r
+            Nothing -> case endOfInputWith collect [] p of
+                (evs, r) -> yieldReversed evs (maybe (pure ()) throwM r)
+            Just chunk -> pieces p chunk
+    -- the events of a piece of a chunk are all in memory at once: with small
+    -- pieces, they stay in the processor's cache
+    pieces p chunk
+        | B.null chunk = go p
+        | otherwise = case feedWith collect [] p (B.take pieceSize chunk) of
+            (evs, r) -> yieldReversed evs (either throwM (\p' -> pieces p' (B.drop pieceSize chunk)) r)
+    pieceSize = 16384
+    collect evs e = e : evs
 
 {- | The elements selected by a function of their depth (the root is at
 0) and name, each with all its content; with 'defaultParseOptions'. The
@@ -78,9 +87,17 @@ elementsWith opts sel = go (newSelectingParser opts sel)
     go p =
         await >>= \case
             Nothing -> case endOfInputWith collect [] p of
-                (es, r) -> mapM_ yield (reverse es) >> maybe (pure ()) throwM r
+                (es, r) -> yieldReversed es (maybe (pure ()) throwM r)
             Just chunk -> case feedWith collect [] p chunk of
-                (es, r) -> mapM_ yield (reverse es) >> either throwM go r
+                (es, r) -> yieldReversed es (either throwM go r)
     collect es = \case
         EventElement e -> e : es
         _ -> es
+
+{- | Yield a list, last element first, and go on. Builds the outputs from the
+end, with no list in the right order in between. What comes after them is
+not evaluated until they are consumed: it may parse more input.
+-}
+yieldReversed :: [o] -> ConduitT i o m r -> ConduitT i o m r
+yieldReversed [] rest = rest
+yieldReversed (o : os) (ConduitT rest) = ConduitT (\k -> List.foldl' HaveOutput (HaveOutput (rest k) o) os)

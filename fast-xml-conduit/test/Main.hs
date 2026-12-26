@@ -29,6 +29,12 @@ main =
                 let (direct, Right p) = feed (newParser defaultParseOptions) doc
                     (rest, Nothing) = endOfInput p
                 evs @?= direct ++ rest
+            , testCase "events of chunks longer than the pieces they are parsed in" $ do
+                let long = "<r>" <> B.concat (replicate 5000 "<item n='1'>x &amp; \xC3\xA9</item>\n") <> "</r>"
+                    (direct, Right p) = feed (newParser defaultParseOptions) long
+                    (rest, Nothing) = endOfInput p
+                evs <- runConduit (CL.sourceList (chunks 50001 long) .| events .| CL.consume)
+                assertBool "events differ" (evs == direct ++ rest)
             , testCase "elements" $ do
                 es <- runConduit (CL.sourceList (chunks 13 doc) .| elements (\d _ -> d == 1) .| CL.consume)
                 length es @?= 300

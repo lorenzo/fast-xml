@@ -6,6 +6,8 @@
   times as long as SAX when every string is read, down from 1.3 to 1.4. The
   content loop goes straight from one piece of markup to the next, and a
   new chunk is no longer copied to join it to what the last one left over.
+* `foldHandle` takes about half the time: the function runs in the parser
+  as it reaches each event, instead of on a list of the events of a chunk.
 
 ## 0.2.0.3
 

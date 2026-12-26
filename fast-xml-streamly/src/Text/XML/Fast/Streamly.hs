@@ -59,8 +59,18 @@ events = eventsWith (newParser defaultParseOptions)
 'newSelectingParser' yields 'EventElement' for the elements it selects.
 -}
 eventsWith :: (MonadThrow m) => Parser -> Stream m B.ByteString -> Stream m Event
-eventsWith p0 = run feed endOfInput id p0
+eventsWith p0 = run feed endOfInput id p0 . Stream.unfoldEach (Unfold.lmap pieces Unfold.fromList)
 {-# INLINE eventsWith #-}
+
+{- | A chunk in pieces. The events of a piece are all in memory at once: with
+small pieces, they stay in the processor's cache.
+-}
+pieces :: B.ByteString -> [B.ByteString]
+pieces chunk
+    | B.null chunk = []
+    | otherwise = B.take pieceSize chunk : pieces (B.drop pieceSize chunk)
+  where
+    pieceSize = 16384
 
 {- | The elements selected by a function of their depth (the root is at
 0) and name, each with all its content; with 'defaultParseOptions'. The
