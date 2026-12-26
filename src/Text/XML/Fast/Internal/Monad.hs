@@ -184,6 +184,10 @@ mkError bs off msg =
 entities (which cannot be referenced from content in a non-validating,
 non-fetching processor, or at all).
 
+The text of an entity in 'optExtraEntities' comes from the caller, so it is
+checked here, where it is used: the strings of a document are turned into
+'Data.Text.Text' without checking them again.
+
 Returns @("", True)@ for a skipped undeclared entity (see 'envLaxUndeclared').
 -}
 lookupGeneral :: B.ByteString -> P (B.ByteString, Bool)
@@ -192,7 +196,10 @@ lookupGeneral n = do
     case M.lookup n (envEntities env) of
         Just (InternalEntity t simple) -> pure (t, simple)
         Nothing
-            | Just t <- M.lookup n (optExtraEntities (envOpts env)) -> pure (t, True)
+            | Just t <- M.lookup n (optExtraEntities (envOpts env)) ->
+                if B.isValidUtf8 t
+                    then pure (t, True)
+                    else failAt ("the text given for entity '" ++ BC.unpack n ++ "' in optExtraEntities is not valid UTF-8")
             | envLaxUndeclared env -> pure (B.empty, True)
         Just ExternalEntity -> failAt ("reference to external entity '" ++ BC.unpack n ++ "' (external entities are not loaded)")
         Just UnparsedEntity -> failAt ("reference to unparsed entity '" ++ BC.unpack n ++ "'")

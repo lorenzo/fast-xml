@@ -75,4 +75,16 @@ extraEntityTests =
             let big = defaultParseOptions{optExtraEntities = M.singleton "e" (B.replicate 100 0x78), optEntityExpansionLimit = 250, optEntityExpansionRatio = 0}
             gives big "<a>&e;&e;</a>" (Right (B.replicate 200 0x78))
             gives big "<a>&e;&e;&e;</a>" (Left "entity expansion limit exceeded")
+        , testCase "text that is not valid UTF-8 is an error where it is used" $ do
+            let bad = defaultParseOptions{optExtraEntities = M.fromList [("half", "ok\xF0"), ("lone", "\xA9"), ("fine", "\xC2\xA9")]}
+                message n = "the text given for entity '" ++ n ++ "' in optExtraEntities is not valid UTF-8"
+                invalid = Left . message
+            gives bad "<a>x&half;y</a>" (invalid "half")
+            gives bad "<a><b/>&lone;</a>" (invalid "lone")
+            gives bad "<a t='&half;'/>" (invalid "half")
+            gives bad "<!DOCTYPE a [<!ENTITY e '<b>&half;</b>'>]><a>&e;</a>" (Left ("in entity 'e': " ++ message "half"))
+            gives bad "<!DOCTYPE a [<!ATTLIST a t CDATA '&lone;'>]><a/>" (invalid "lone")
+            -- no error if the document does not use it, or declares its own
+            gives bad "<a>&fine;</a>" (Right "\xC2\xA9")
+            gives bad "<!DOCTYPE a [<!ENTITY half '1/2'>]><a>&half;</a>" (Right "1/2")
         ]

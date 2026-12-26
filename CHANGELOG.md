@@ -12,6 +12,9 @@
   pure fold: the parser was not specialised to the callbacks.
 * A stream reports the events of an entity that come before an error later
   in the same run of text, as `Text.XML.Fast.SAX.IO` does.
+* The text of an entity in `optExtraEntities` must be valid UTF-8 where a
+  document uses it: otherwise parsing fails. Before, the compact DOM made
+  an invalid `Text` from it, and reading that could go out of bounds.
 
 ## 0.2.0.3
 

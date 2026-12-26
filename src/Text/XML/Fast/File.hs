@@ -55,9 +55,11 @@ import System.Posix.Types (COff (..))
 bytes are loaded from the file as they are used. The mapping is removed
 once the result (and every slice of it) is garbage.
 
-The file must not change while the result is in use. In particular, if
-it is truncated, reading the missing part stops the program with a bus
-error (SIGBUS), which cannot be caught.
+The file must not change while the result is in use. If it is truncated,
+reading the missing part stops the program with a bus error (SIGBUS),
+which cannot be caught. If its bytes change, they may no longer be the
+valid UTF-8 that the parser checked for and relies on, and reading them
+can go past the end of the file's memory.
 
 Something that is not a regular file (a pipe, a terminal) is read into
 memory with 'B.readFile', as it cannot be mapped. On Windows and WASI,

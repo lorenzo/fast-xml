@@ -246,9 +246,10 @@ data ParseOptions = ParseOptions
     @eacute@, ...) for documents that use them without a DTD. The text is
     inserted as character data, as it is: it is not parsed for markup or
     references (in attribute values, its tabs and line ends become spaces,
-    as for declared entities). It must be valid UTF-8 made of characters
-    legal in XML; it is not checked. Entities the document declares, and
-    the five predefined ones, take precedence. Expansions count towards
+    as for declared entities). If it is not valid UTF-8, a document that
+    uses the entity fails to parse. Its characters should be legal in XML,
+    which is not checked. Entities the document declares, and the five
+    predefined ones, take precedence. Expansions count towards
     'optEntityExpansionLimit'. Default: empty.
     -}
     }
