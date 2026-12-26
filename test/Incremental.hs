@@ -21,6 +21,8 @@ import Text.XML.Fast
 import Text.XML.Fast.SAX qualified as SAX
 import Text.XML.Fast.Stream
 
+import Streaming (withTempFile)
+
 -- | The events of the whole input, from the SAX fold.
 saxEvents :: ParseOptions -> B.ByteString -> Either XmlError [Event]
 saxEvents opts = fmap reverse . SAX.foldWith opts h []
@@ -213,9 +215,8 @@ incrementalTests = do
                     count n (EventStart _ _) = n + 1
                     count n _ = n
                 foldLazy (newParser defaultParseOptions) count (0 :: Int) (BL.fromChunks (chunksOf [100] doc)) @?= Right 1001
-                let path = "dist-newstyle/incremental-test.xml"
-                B.writeFile path doc
-                r <- withBinaryFile path ReadMode (foldHandle (newParser defaultParseOptions) (\n e -> pure (count n e)) (0 :: Int))
+                r <- withTempFile doc \path ->
+                    withBinaryFile path ReadMode (foldHandle (newParser defaultParseOptions) (\n e -> pure (count n e)) (0 :: Int))
                 r @?= Right 1001
             , testCase "an end tag with a name longer than the margin, cut anywhere" $ do
                 let nm = BC.replicate 200000 'n'

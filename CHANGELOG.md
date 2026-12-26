@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0.3
+
+* The test suite passes when run from the Hackage package: one test wrote
+  to `dist-newstyle/`, which need not exist, and now uses a temporary file
+  ([#1](https://github.com/lorenzo/fast-xml/issues/1)). The library is
+  unchanged.
+
 ## 0.2.0.2
 
 * Build with GHC 9.6 and 9.8: `Text.XML.Fast.Stream` used `foldl'` from

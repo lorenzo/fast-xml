@@ -1,7 +1,7 @@
 {- | Tests of what is there for huge files: 'mapFile', the SAX interface
 in IO, and the folds over selected elements.
 -}
-module Streaming (streamingTests) where
+module Streaming (streamingTests, withTempFile) where
 
 import Control.Exception (ErrorCall (..), IOException, bracket, throwIO, try)
 import Data.ByteString qualified as B
