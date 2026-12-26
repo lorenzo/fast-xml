@@ -265,6 +265,52 @@ incrementalTests = do
                     Right expected = saxEvents defaultParseOptions doc
                 forM_ [[1000], [1], [4096], [7, 4000]] \sizes ->
                     streamEvents (newParser defaultParseOptions) (chunksOf sizes doc) @?= (expected, Nothing)
+            , testCase "the events before an error in text come first" $
+                forM_ ["bad]]>", "x&amp;bad]]>", "bad\xEF\xBF\xBF", "bad\x01", "&no;"] \text -> do
+                    let events = fst . streamEvents (newParser defaultParseOptions)
+                    -- in one chunk, and far enough from its end to be reported at once
+                    forM_ ["</r>", BC.replicate 100000 ' ' <> "</r>"] \end ->
+                        assertEqual (show text) (events ["<r><a/>"]) (events ["<r><a/>" <> text <> end])
+            , testCase "large chunks that end inside markup and text" $ do
+                -- records of varying length, to move the ends of the chunks
+                -- through the markup; some have an attribute, text and a
+                -- comment longer than what is joined to a chunk's leftover
+                let start = "<!DOCTYPE r [<!ENTITY s 'simple'><!ENTITY m 'x<i>y</i>z'>]>\n<r>"
+                    long = BC.replicate 5000 'l'
+                    oversized = "<long a='" <> long <> "'>" <> long <> "</long><!--" <> long <> "-->"
+                    record i =
+                        B.concat
+                            [ "<rec n='" <> BC.pack (show i) <> "' e='&lt;\xC3\xA9'>\r\n"
+                            , B.concat (replicate (i `mod` 37) "\xE2\x82\xAC\xF0\x9F\x98\x80")
+                            , "&amp;&s;&m;<e/>"
+                            , "<!-- c\xC3\xA9 --><?pi some data?><![CDATA[<&]]>\r"
+                            , if i `mod` 40 == 0 then oversized else ""
+                            , "</rec>\n"
+                            ]
+                    body = B.concat (map record [1 .. 600 :: Int])
+                    doc = start <> body <> "</r>\r\n<!-- end -->\r\n"
+                    sel d _ = d == 1
+                    Right expected = saxEvents defaultParseOptions doc
+                    Right selected = reverse <$> SAX.foldElements sel (flip (:)) [] doc
+                    allSizes = [[4096], [4099], [5003], [7001, 1], [4096, 3, 2, 9000], [65536]]
+                forM_ allSizes \sizes -> do
+                    let label = "chunks of " ++ show sizes
+                        chunks = chunksOf sizes doc
+                        (evs, err) = streamEvents (newParser defaultParseOptions) chunks
+                        (evs', err') = streamEvents (newSelectingParser defaultParseOptions sel) chunks
+                    assertEqual label Nothing err
+                    assertBool (label ++ ": events differ") (evs == expected)
+                    assertEqual (label ++ ", selecting") Nothing err'
+                    assertBool (label ++ ": elements differ") ([e | EventElement e <- evs'] == selected)
+                -- an error after many chunks: the same offset, line and column
+                forM_ ["<bad></r>", "&undeclared;</r>", "\r\r\n<x a='1' a='2'/></r>", "</r>\r\n\rtrailing"] \end -> do
+                    let bad = start <> body <> end
+                        Left expectedError = saxEvents defaultParseOptions bad
+                    forM_ allSizes \sizes ->
+                        assertEqual
+                            ("chunks of " ++ show sizes ++ ", ending in " ++ show end)
+                            (Just expectedError)
+                            (snd (streamEvents (newParser defaultParseOptions) (chunksOf sizes bad)))
             , testCase "events come as the input arrives" $ do
                 let (evs1, Right p1) = feed (newParser defaultParseOptions) "<a><b>x</b>"
                     (evs2, Right p2) = feed p1 "<c/>"

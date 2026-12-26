@@ -246,13 +246,15 @@ With streamly: `elements sel :: Stream m ByteString -> Stream m Element`, the sa
 ### Stream numbers and caveats
 
 * On the 6.7 GB file above, read as a stream, memory stayed under 15 MB (heap under 700 KB)
-  in each case. `foldLazy` over a lazily read file took 23 s for every event, and 18 s
+  in each case. With version 0.2.0.3, `foldLazy` over a lazily read file took 23 s for every event, and 18 s
   selecting the 40 million records as `Element`s. `foldHandle` (callbacks in IO) took 28 s.
-* On the benchmark documents below, streaming in 64 KB chunks takes 1.4 to 1.7 times as long
-  as SAX over the whole input: for a file on disk, `mapFile` with SAX is faster.
-* Through the adapters, on a 97 MB file of 600,000 records: every event took 265 ms with
-  `foldLazy`, 331 ms through streamly and 381 ms through conduit. Selecting the records took
-  about 230 ms with either.
+* On the benchmark documents below, streaming in 64 KB chunks and reading every string takes
+  about 1.1 times as long as SAX over the whole input (0.8 times on the deeply nested one).
+  If you ignore the text, SAX can be further ahead (1.5 times on the prose document): it then
+  skips joining the pieces of text around references, which a stream always does.
+* Through the adapters, on a 91 MB file of 600,000 records: every event took 131 ms with
+  `foldLazy`, 223 ms through streamly and 299 ms through conduit (SAX took 145 ms). Selecting
+  the records took about 170 ms with either.
 * Events are reported before the rest of the document is checked, and their strings share
   the input's buffers: the first two huge-file caveats apply.
 * A malformed piece of markup near the end of the input received so far is reported once

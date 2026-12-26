@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+* `Text.XML.Fast.Stream` is faster: in 64 KB chunks it now takes about 1.1
+  times as long as SAX when every string is read, down from 1.3 to 1.4. The
+  content loop goes straight from one piece of markup to the next, and a
+  new chunk is no longer copied to join it to what the last one left over.
+
 ## 0.2.0.3
 
 * The test suite passes when run from the Hackage package: one test wrote
