@@ -322,7 +322,7 @@ rootNamespace doc = qnNamespace . neName <$> resolve doc
   as expat does. XML 1.1 is not supported.
 * **Undeclared entities from a table:** for documents that use entities without declaring
   them, such as HTML's `&nbsp;`, give their text in `optExtraEntities`:
-  `parseWith defaultParseOptions{optExtraEntities = M.fromList [("nbsp", "\xC2\xA0")]}`.
+  `parseWith defaultParseOptions{optExtraEntities = M.fromList [("nbsp", entityText "\xA0")]}`.
 
 ## Safety limits
 

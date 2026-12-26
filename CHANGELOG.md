@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+* Breaking: the texts in `optExtraEntities` have the type `EntityText`,
+  made from `Text` with `entityText`, so that they are always valid UTF-8.
+  Write `entityText t` for `encodeUtf8 t`, and `entityText "\xA0"` for the
+  bytes `"\xC2\xA0"`. Parsing no longer fails for invalid text there.
+
 ## 0.2.0.4
 
 * `Text.XML.Fast.Stream` is faster: in 64 KB chunks it now takes about 1.1

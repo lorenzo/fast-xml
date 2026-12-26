@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+* Allow fast-xml 0.3.
+
 ## 0.1.0.1
 
 * `events` is faster: the events of a chunk go to the pipeline without

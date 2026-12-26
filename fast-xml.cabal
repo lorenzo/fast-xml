@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               fast-xml
-version:            0.2.0.4
+version:            0.3.0.0
 synopsis:           A fast, complete, well-formedness-checking XML 1.0 parser built on flatparse
 description:
   A fast, complete, non-validating XML 1.0 parser for strict 'ByteString'
@@ -101,6 +101,7 @@ library
     Text.XML.Fast.Internal.DOM
     Text.XML.Fast.Internal.SAX
     Text.XML.Fast.Internal.Encoding
+    Text.XML.Fast.Internal.EntityText
     Text.XML.Fast.Internal.Text
     Text.XML.Fast.Internal.RawText
   build-depends:
@@ -152,6 +153,7 @@ test-suite fast-xml-inspection
   ghc-options:      -O2 -fplugin=Test.Inspection.Plugin
   other-modules:
     Text.XML.Fast.Types
+    Text.XML.Fast.Internal.EntityText
     Text.XML.Fast.Internal.Tables
     Text.XML.Fast.Internal.Prim
     Text.XML.Fast.Internal.Monad

@@ -91,6 +91,7 @@ import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Internal qualified as BI
 import Data.ByteString.Unsafe qualified as BU
+import Data.Coerce (coerce)
 import Data.Foldable (toList)
 import Data.Map.Strict qualified as M
 import Data.Primitive.ByteArray
@@ -118,6 +119,7 @@ import Data.Text qualified as T
 import Text.XML.Fast.Internal.Encoding (prepare)
 import Text.XML.Fast.Internal.Lexer hiding (name)
 import Text.XML.Fast.Internal.Lexer qualified as L
+import Text.XML.Fast.Internal.EntityText (EntityText (..))
 import Text.XML.Fast.Internal.Prim (matchEndName)
 import Text.XML.Fast.Internal.Prolog (documentEnd, rootOpener)
 import Text.XML.Fast.Internal.Prolog qualified as Prolog
@@ -500,7 +502,8 @@ prepareDecls b env
         stored <- foldM store M.empty strs
         pure env{envPlain = plain, envStored = stored}
   where
-    extra = optExtraEntities (envOpts env)
+    -- the same map (a 'coerce' of 'EntityText'), not a converted one
+    extra = coerce (optExtraEntities (envOpts env)) :: M.Map B.ByteString B.ByteString
 
 addressKey :: B.ByteString -> (Int, Int)
 addressKey (BI.BS fp len) = (unsafeForeignPtrToPtr fp `minusPtr` nullPtr, len)

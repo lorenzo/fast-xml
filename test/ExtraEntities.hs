@@ -5,6 +5,7 @@ module ExtraEntities (extraEntityTests) where
 
 import Data.ByteString qualified as B
 import Data.Map.Strict qualified as M
+import Data.Text qualified as T
 import Test.Tasty
 import Test.Tasty.HUnit
 
@@ -14,7 +15,7 @@ import Text.XML.Fast.SAX qualified as SAX
 import Text.XML.Fast.Stream
 
 opts :: ParseOptions
-opts = defaultParseOptions{optExtraEntities = M.fromList [("nbsp", "\xC2\xA0"), ("amp", "WRONG"), ("ws", "a\tb\nc"), ("lt2", "<b>&x;")]}
+opts = defaultParseOptions{optExtraEntities = M.fromList [("nbsp", entityText "\xA0"), ("amp", entityText "WRONG"), ("ws", entityText "a\tb\nc"), ("lt2", entityText "<b>&x;")]}
 
 -- | The text of the root element, from the DOM.
 domText :: ParseOptions -> B.ByteString -> Either String B.ByteString
@@ -72,19 +73,17 @@ extraEntityTests =
             attrs opts doc @?= Right expected
             cattrs opts doc @?= Right expected
         , testCase "expansions count towards the limit" $ do
-            let big = defaultParseOptions{optExtraEntities = M.singleton "e" (B.replicate 100 0x78), optEntityExpansionLimit = 250, optEntityExpansionRatio = 0}
+            let big = defaultParseOptions{optExtraEntities = M.singleton "e" (entityText (T.replicate 100 "x")), optEntityExpansionLimit = 250, optEntityExpansionRatio = 0}
             gives big "<a>&e;&e;</a>" (Right (B.replicate 200 0x78))
             gives big "<a>&e;&e;&e;</a>" (Left "entity expansion limit exceeded")
-        , testCase "text that is not valid UTF-8 is an error where it is used" $ do
-            let bad = defaultParseOptions{optExtraEntities = M.fromList [("half", "ok\xF0"), ("lone", "\xA9"), ("fine", "\xC2\xA9")]}
-                message n = "the text given for entity '" ++ n ++ "' in optExtraEntities is not valid UTF-8"
-                invalid = Left . message
-            gives bad "<a>x&half;y</a>" (invalid "half")
-            gives bad "<a><b/>&lone;</a>" (invalid "lone")
-            gives bad "<a t='&half;'/>" (invalid "half")
-            gives bad "<!DOCTYPE a [<!ENTITY e '<b>&half;</b>'>]><a>&e;</a>" (Left ("in entity 'e': " ++ message "half"))
-            gives bad "<!DOCTYPE a [<!ATTLIST a t CDATA '&lone;'>]><a/>" (invalid "lone")
-            -- no error if the document does not use it, or declares its own
-            gives bad "<a>&fine;</a>" (Right "\xC2\xA9")
-            gives bad "<!DOCTYPE a [<!ENTITY half '1/2'>]><a>&half;</a>" (Right "1/2")
+        , testCase "text from Text reads as UTF-8 bytes in every front end" $ do
+            let o = defaultParseOptions{optExtraEntities = M.fromList [("e", entityText "\xE9\x20AC\x1D11E")]}
+                utf8 = "\xC3\xA9\xE2\x82\xAC\xF0\x9D\x84\x9E"
+            gives o "<a>x&e;y</a>" (Right ("x" <> utf8 <> "y"))
+            fmap (C.textContentT . C.root) (C.parseWith o "<a>&e;</a>") @?= Right "\xE9\x20AC\x1D11E"
+            entityTextUtf8 (entityText "\xE9\x20AC\x1D11E") @?= utf8
+        , testCase "a half surrogate pair, which UTF-8 cannot hold, is replaced" $
+            entityTextUtf8 (entityText (T.pack "\xD800")) @?= "\xEF\xBF\xBD"
+        , testCase "shown as the call that makes it" $
+            show (Just (entityText "a\xA0")) @?= "Just (entityText \"a\\160\")"
         ]
