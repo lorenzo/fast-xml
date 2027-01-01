@@ -1,0 +1,34 @@
+# The benchmark record. Run with LYNCEUS_ACCEPT=1 to overwrite.
+#
+# compiler    The compiler the benchmarks were built with, which what
+#             they allocate depends on.
+# processor   The processor the instructions were counted on, which
+#             how many there are depends on, or none.
+#
+# Every other line is a benchmark:
+#
+# group         The group of the benchmark.
+# allocated     The bytes it allocates.
+# instructions  The instructions it retires in user space, or - where
+#               they were not counted.
+# benchmark     The name of the benchmark.
+
+compiler ghc 9.14.1
+processor none
+
+# group      allocated  instructions  benchmark
+compact       23436776             -  malformed
+compact       33220088             -  markup
+compact        9640784             -  prose
+options       23808768             -  malformed
+options       33541168             -  markup
+options        9711224             -  prose
+render        15146848             -  malformed
+render        21418928             -  markup
+render         4674872             -  prose
+tokens        12612344             -  malformed
+tokens        20736320             -  markup
+tokens         6143648             -  prose
+tree          27517264             -  malformed
+tree          37666696             -  markup
+tree          10822360             -  prose
