@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               fast-html
-version:            0.1.0.1
+version:            0.1.0.2
 synopsis:           A fast parser for HTML5, malformed or not
 description:
   The parser of the HTML standard, for strict 'ByteString' input. It makes
@@ -103,6 +103,7 @@ benchmark fast-html-bench
   ghc-options:      -rtsopts "-with-rtsopts=-A64m"
   build-depends:
       base < 5
+    , blaze-markup
     , bytestring
     , deepseq
     , fast-html

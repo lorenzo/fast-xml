@@ -279,7 +279,17 @@ rules.
 | prose, 384 KB | 1.6 ms | 1.8 ms | 53 ms | 0.8 ms | 22 ms |
 | the page of the standard linked above, 883 KB | 5.8 ms | 6.5 ms | 97 ms | 2.5 ms | 62 ms |
 
-`renderHtml` writes these trees as HTML again in 2.8, 0.7 and 3.1 ms.
+Writing these trees as HTML again, against blaze-markup:
+
+| input | `renderHtml` | blaze, from a tree | blaze, markup already built |
+|---|---|---|---|
+| table rows | 2.8 ms | 3.7 ms | 2.9 ms |
+| prose | 0.73 ms | 0.92 ms | 0.80 ms |
+| the page of the standard | 3.0 ms | 4.1 ms | 3.3 ms |
+
+"From a tree" includes turning the tree into blaze's `Markup`, as a program that renders a parsed
+page has to. To make pages from templates, use blaze: tags that are fixed in the code are what it is
+fast at, and the table rows written that way take it 2.1 ms.
 
 ## License
 

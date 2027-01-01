@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0.2
+
+The README and the benchmark compare rendering with `blaze-markup`. The library
+is unchanged.
+
 ## 0.1.0.1
 
 The README has examples. The library is unchanged.
