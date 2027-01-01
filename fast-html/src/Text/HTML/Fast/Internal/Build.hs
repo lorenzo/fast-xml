@@ -48,8 +48,6 @@ data Env s = Env
     , textOnly :: !(MutVar s (Maybe Mode))
     -- ^ how to read the input, in an element that has only text
     , outside :: !(MutVar s Outside)
-    , implied :: !(MutVar s [El])
-    -- ^ for 'optOmitImplied': the elements to leave out, except for the body
     }
 
 scripting :: Env s -> Bool
@@ -101,13 +99,15 @@ bodyImplied = Field 9
 copied :: Field Int
 copied = Field 10
 
--- | What is in the document next to the root element.
+-- | What is not in the tree, or will not be.
 data Outside = Outside
     { beforeDoctype :: [Misc]
     , theDoctype :: Maybe Doctype
     , beforeRoot :: [Misc]
     , afterRoot :: [Misc]
     -- ^ each of these with the last one first
+    , leftOut :: [El]
+    -- ^ for 'optOmitImplied', except for the body
     }
 
 data InsertionMode
@@ -369,7 +369,7 @@ impliedTag :: Tag -> Build s StartTag
 impliedTag t = do
     s <- bare t
     omit <- asks (optOmitImplied . options)
-    when omit (modify implied (element s :))
+    when omit (modify outside \o -> o{leftOut = element s : leftOut o})
     pure s
 
 -- | The appropriate place for inserting a node.

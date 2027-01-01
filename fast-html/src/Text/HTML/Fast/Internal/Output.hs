@@ -13,7 +13,6 @@ import Control.Exception (AsyncException (HeapOverflow), throw)
 import Control.Monad (unless, when)
 import Control.Monad.ST (ST)
 import Data.ByteString qualified as B
-import Data.Foldable (for_)
 import Data.IntMap.Strict qualified as IM
 import Data.Map.Strict qualified as M
 import Data.Primitive.ByteArray
@@ -29,21 +28,17 @@ import Text.XML.Fast.Types
 {- | Makes the result from the root element, and from what is before and after
 it. The tree is of no use after that.
 -}
-data Output a = Output
-    { needsStarts :: !Bool
-    -- ^ whether the tree has to have 'starts'
-    , makeOutput :: !(forall s. Tree s -> El -> Prolog -> [Misc] -> ST s a)
-    }
+newtype Output a = Output (forall s. Tree s -> El -> Prolog -> [Misc] -> ST s a)
 
 compactOutput :: Output Compact.Document
-compactOutput = Output False \t root before after -> fst <$> compact t root before after
+compactOutput = Output \t root before after -> fst <$> compact False t root before after
 
 -- | With where the tags of the elements are.
 offsetsOutput :: Output (Compact.Document, Offsets)
-offsetsOutput = Output True compact
+offsetsOutput = Output (compact True)
 
 ordinaryOutput :: Output Document
-ordinaryOutput = Output False \t root before after -> (\e -> Document before e after) <$> ordinary t root
+ordinaryOutput = Output \t root before after -> (\e -> Document before e after) <$> ordinary t root
 
 --------------------------------------------------------------------------------
 -- Text
@@ -86,21 +81,22 @@ same, as each takes 5 numbers or more.
 -}
 newtype Offsets = Offsets (PrimArray Int)
 
-compact :: Tree s -> El -> Prolog -> [Misc] -> ST s (Compact.Document, Offsets)
-compact t (El root) before after = do
+-- | Given whether to make the offsets.
+compact :: Bool -> Tree s -> El -> Prolog -> [Misc] -> ST s (Compact.Document, Offsets)
+compact withOffsets t (El root) before after = do
     settle t
     arr <- readMutVar (bNodes b)
     size <- readPrimArray (compactSize t) 0
     when (size >= tooLarge) (throw HeapOverflow)
     out <- newPrimArray size
+    offsets <- newPrimArray (if withOffsets then size `quot` 5 + 1 else 0)
     nameOf <- namesOnce t
     let
         -- write the node at @i@ to @o@, and then all that follows
         node i o =
-            readPrimArray arr i >>= \kind -> do
+            readPrimArray arr i >>= \kind -> if isElement kind then element kind i o else do
                 writePrimArray out o kind
                 case kind of
-                    TagElement -> element i o
                     TagText -> do
                         end <- lastText i
                         s <- if end == i then readStr arr (i + stringSlot) else joined t . pieces =<< textRun arr end
@@ -112,7 +108,9 @@ compact t (El root) before after = do
                     _ -> do
                         copyMutablePrimArray out (o + 1) arr (i + stringSlot) 2
                         next i (o + 3)
-        element i o = do
+        element kind i o = do
+            writePrimArray out o TagElement
+            when withOffsets (writePrimArray offsets (o `quot` 5) (startOf kind))
             count <- readPrimArray arr (i + countSlot)
             start <- readPrimArray arr (i + attributesSlot)
             first <- readPrimArray arr (i + firstSlot)
@@ -120,9 +118,12 @@ compact t (El root) before after = do
             writePrimArray out (o + 3) count
             unless (count == 0) (copyMutablePrimArray out (attrIndex o 0) arr start (4 * count))
             let inside = attrIndex o count
-            -- it is not on the stack any more: keep where it went
-            writePrimArray arr (i + positionSlot) o
-            if first < 0 then close o inside >> next i inside else node first inside
+            if first < 0
+                then close o inside >> next i inside
+                else do
+                    -- it is not on the stack any more: keep where it went
+                    writePrimArray arr (i + positionSlot) o
+                    node first inside
         -- the element at @o@ goes up to here
         close o = writePrimArray out (o + 4)
         next i o
@@ -143,22 +144,11 @@ compact t (El root) before after = do
     shrinkMutablePrimArray out used
     nodes <- unsafeFreezePrimArray out
     side <- frozenSide b
-    offsets <- maybe (pure emptyPrimArray) (\ref -> readMutVar ref >>= offsetsOf arr used) (starts t)
-    pure (Compact.Document (bInput b) side nodes before after M.empty, Offsets offsets)
+    when withOffsets (shrinkMutablePrimArray offsets (used `quot` 5 + 1))
+    starts <- unsafeFreezePrimArray offsets
+    pure (Compact.Document (bInput b) side nodes before after M.empty, Offsets starts)
   where
     b = buffers t
-
--- | Given how long the compact DOM is, and where the tags are.
-offsetsOf :: MutablePrimArray s Int -> Int -> IM.IntMap Int -> ST s (PrimArray Int)
-offsetsOf arr used begins = do
-    let n = used `quot` 5 + 1
-    offsets <- newPrimArray n
-    setPrimArray offsets 0 n (-1)
-    for_ (IM.toList begins) \(i, start) -> do
-        o <- readPrimArray arr (i + positionSlot)
-        -- not if it was ignored
-        unless (o < 0) (writePrimArray offsets (o `quot` 5) start)
-    unsafeFreezePrimArray offsets
 
 -- | Gives the names of elements, each of which it stores when it first comes up.
 namesOnce :: Tree s -> ST s (Atom -> ST s Str)
@@ -237,13 +227,13 @@ ordinary t (El root) = do
             | i < 0 = pure acc
             | otherwise =
                 readPrimArray arr i >>= \case
+                    kind | isElement kind -> add . NodeElement =<< element i
                     TagText -> do
                         run <- textRun arr i
                         let !x = case pieces run of
                                 [s] -> string s
                                 ss -> B.concat (map string ss)
                         children (NodeText x : acc) (beyond run)
-                    TagElement -> add . NodeElement =<< element i
                     TagComment -> add . NodeComment =<< stringIn (i + stringSlot)
                     _ -> do
                         target <- stringIn (i + stringSlot)

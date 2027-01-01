@@ -16,7 +16,7 @@ import Control.Monad.ST (ST, runST)
 import Control.Monad.Trans.Reader (ReaderT (..), asks)
 import Data.ByteString qualified as B
 import Data.Foldable (for_)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe)
 import Data.Primitive.MutVar
 import Data.Primitive.PrimArray
 import Data.Traversable (for)
@@ -41,8 +41,8 @@ import Text.XML.Fast.Types (Attribute (..), Doctype (Doctype), ExternalID (..), 
 
 -- | The input is that of 'Text.HTML.Fast.Tokenizer.preprocess'.
 buildDocument :: Output a -> ParseOptions -> B.ByteString -> a
-buildDocument (Output wantsStarts result) opts s = runST do
-    t <- newTree wantsStarts s
+buildDocument (Output result) opts s = runST do
+    t <- newTree s
     env <- newEnv opts t none
     parseWith env s
     runReaderT omitImplied env
@@ -52,8 +52,8 @@ buildDocument (Output wantsStarts result) opts s = runST do
 
 -- | The content of this element. It comes in an @html@ element.
 buildFragment :: Output a -> ParseOptions -> Context -> B.ByteString -> a
-buildFragment (Output wantsStarts result) opts ctxName s = runST do
-    t <- newTree wantsStarts s
+buildFragment (Output result) opts ctxName s = runST do
+    t <- newTree s
     a <- atomFor t (Raw False n)
     ctx <- newElement t a
     let kind = if ns == HTML then tagOf a else foreignTag ns n []
@@ -90,8 +90,7 @@ newEnv opts t ctx = do
             <$> newMutVar []
             <*> newMutVar noFormatting
             <*> newMutVar Nothing
-            <*> newMutVar (Outside [] Nothing [] [])
-            <*> newMutVar []
+            <*> newMutVar (Outside [] Nothing [] [] [])
     flip runReaderT env do
         switchTo Initial
         for_ [bodyElement, headElement, formElement] (`put` none)
@@ -101,7 +100,7 @@ newEnv opts t ctx = do
 -- | For 'optOmitImplied', after all else.
 omitImplied :: Build s ()
 omitImplied = do
-    getRef implied >>= mapM_ (\e -> inTree (`unwrap` e))
+    getRef outside >>= mapM_ (\e -> inTree (`unwrap` e)) . leftOut
     omit <- asks (optOmitImplied . options)
     noTag <- get bodyImplied
     when (omit && noTag) do
@@ -116,21 +115,17 @@ run :: Env s -> ParserST s () () ()
 run env = go
   where
     build act = liftST (runReaderT act env)
-    !noteStarts = isJust (starts (tree env))
     go = do
         mode <- build inputMode
         lexeme mode >>= \case
             StartOf n -> do
-                e <- build (inTree \t -> newElement t =<< atomFor t n)
-                when noteStarts (build (inTree \t -> startsAt t e n))
+                e <- build (inTree (`newElementFor` n))
                 let add _ a v = let !a' = rawName a; !v' = rawValue v in build (inTree \t -> addAttribute t e a' v')
                 attributesWith add () >>= \case
                     Attributes _ closing -> do
                         build (inTree (`dropRepeats` e))
                         t <- build (tagAt e)
-                        step (Start (StartTag t e closing))
-                        when (closing && optXhtml (options env)) (build (endAtOnce t e))
-                        go
+                        if closing then build (selfClosed t e) >> go else next (Start (StartTag t e False))
                     Unfinished -> finish
             EndOf n ->
                 attributesWith (\_ _ _ -> pure ()) () >>= \case
@@ -146,21 +141,25 @@ run env = go
             InstructionOf target x -> next (Note (MiscInstruction (Instruction target x)))
             DoctypeOf d -> next (DoctypeInput d)
             InputEnd -> finish
-    next input = step input >> go
-    step input = build (put skipNewline False >> dispatch input)
+    next input = build (put skipNewline False >> dispatch input) >> go
     finish = build (dispatch EndOfFile)
 
 {- | For 'optXhtml': the end tag of an element that has none, unless it is one
 that is never open, such as a @br@, or was ignored.
 -}
-endAtOnce :: Tag -> El -> Build s ()
-endAtOnce t e = whenM (isOpen e) do
-    name <- inTree (`elName` e)
-    dispatch (End t name)
-    -- after a plaintext, which no end tag can end in HTML
-    setRef textOnly Nothing
+selfClosed :: Tag -> El -> Build s ()
+selfClosed t e = do
     put skipNewline False
-{-# NOINLINE endAtOnce #-}
+    dispatch (Start (StartTag t e True))
+    xhtml <- asks (optXhtml . options)
+    open <- isOpen e
+    when (xhtml && open) do
+        name <- inTree (`elName` e)
+        dispatch (End t name)
+        -- after a plaintext, which no end tag can end in HTML
+        setRef textOnly Nothing
+        put skipNewline False
+{-# NOINLINE selfClosed #-}
 
 inputMode :: Build s Mode
 inputMode =
@@ -274,15 +273,15 @@ adoptionAgency subject = do
                     | at < 0 -> modify formatting (delete e)
                     | at < start -> pure ()
                     | otherwise -> do
-                        may <- mayCopy
                         above <- onStack (`openFrom` (at + 1))
                         breakM (fmap (`member` special) . tagAt . openEl) above >>= \case
-                            (between, block : deeper) | may -> do
-                                adopt e at (reverse between) block deeper
-                                go (count - 1)
-                            _ -> do
-                                popFrom at
-                                modify formatting (delete e)
+                            (between, block : deeper) -> do
+                                may <- mayCopy
+                                if may
+                                    then adopt e at (reverse between) block deeper >> go (count - 1)
+                                    else close e at
+                            _ -> close e at
+    close e at = popFrom at >> modify formatting (delete e)
     breakM p = \case
         [] -> pure ([], [])
         x : xs ->
