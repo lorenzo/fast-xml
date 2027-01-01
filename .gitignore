@@ -5,3 +5,4 @@ dist-newstyle/
 dist-check/
 /fast-html/test/html5lib-tests/
 /fast-html/test/wpt/
+dist-wasm/

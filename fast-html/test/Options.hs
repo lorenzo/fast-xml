@@ -147,8 +147,9 @@ optionTests =
                    , testCase "fragments" do
                         map render (parseFragmentWith stray (InHtml "div") "<td>1<td>2") @?= ["<td>1</td>", "<td>2</td>"]
                         map render (parseFragmentWith stray (InHtml "tr") "<td>1<td>2") @?= ["<td>1</td>", "<td>2</td>"]
-                   , testProperty "no change without such tags outside of a table" \(TagSoup s) ->
-                        let d = parseWith stray s in counterexample (show d) (not ("template" `B.isInfixOf` BC.map toLower s) && all ((`notElem` parts) . elementName) (outsideTables (docRoot d)) ==> d === parse s)
+                   , -- a frameset can remove the body, and the cells with it
+                     testProperty "no change without such tags outside of a table" \(TagSoup s) ->
+                        let d = parseWith stray s in counterexample (show d) (not (any (`B.isInfixOf` BC.map toLower s) ["template", "frameset"]) && all ((`notElem` parts) . elementName) (outsideTables (docRoot d)) ==> d === parse s)
                    , testProperty "a proper tree" \(TagSoup s) -> let d = parseWith stray s in counterexample (show d) (properNode (NodeElement (docRoot d)))
                    , testProperty "no text is lost" \(TagSoup s) ->
                         -- SVG and MathML read scripts and comments in another way, and end sooner here

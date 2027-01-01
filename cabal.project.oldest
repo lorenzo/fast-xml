@@ -1,0 +1,4 @@
+-- fast-html with the oldest fast-xml that it allows, from Hackage.
+packages: fast-html
+tests: True
+constraints: fast-xml ==0.3.1.0

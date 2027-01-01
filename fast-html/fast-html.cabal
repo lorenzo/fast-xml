@@ -23,7 +23,7 @@ category:           HTML, Parsing
 build-type:         Simple
 extra-doc-files:    README.md
                     CHANGELOG.md
-tested-with:        GHC == 9.14.1
+tested-with:        GHC == 9.6.7, GHC == 9.12.4, GHC == 9.14.1
 
 source-repository head
   type:     git
@@ -78,7 +78,9 @@ test-suite fast-html-test
   hs-source-dirs:   test
   main-is:          Main.hs
   other-modules:    Foreign, Html5lib, Options, Properties, TreeConstruction, TreeProperties
-  ghc-options:      -threaded
+  -- WASI has no threaded runtime
+  if !arch(wasm32)
+    ghc-options:    -threaded
   build-depends:
       base < 5
     , aeson            >= 2.0
