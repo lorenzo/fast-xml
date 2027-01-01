@@ -5,7 +5,8 @@
 * New module `Text.XML.Fast.XHTML`. `xhtmlParseOptions` parses documents
   that use the named entities of HTML, such as `&nbsp;`, and `htmlEntities`
   is the table of them. `renderHtml` writes a document as HTML to serve as
-  `text/html`, where browsers misread `<script/>` and `<div/>`.
+  `text/html`, where browsers misread `<script/>` and `<div/>`. It uses the
+  package `text-builder-linear`, a new dependency.
 * `Text.XML.Fast.Internal.Compact` and `Text.XML.Fast.Internal.Prim` are
   exposed for the package `fast-html`. They can change in any release.
 

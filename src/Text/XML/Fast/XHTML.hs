@@ -1,3 +1,5 @@
+{-# LANGUAGE LinearTypes #-}
+
 {- | XHTML: parsing it with the named entities of HTML, and rendering it as
 HTML that browsers read the same way.
 
@@ -20,23 +22,26 @@ module Text.XML.Fast.XHTML (
     -- * Rendering as HTML
     -- $rendering
     renderHtml,
-    renderHtmlBuilder,
     renderHtmlElement,
-    renderHtmlElementBuilder,
 ) where
 
+import Control.Monad.ST (ST)
+import Control.Monad.ST.Unsafe (unsafeIOToST, unsafeSTToIO)
 import Data.ByteString qualified as B
-import Data.ByteString.Builder qualified as BB
 import Data.ByteString.Char8 qualified as BC
-import Data.ByteString.Lazy qualified as BL
+import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
 import Data.Char (chr, digitToInt, toLower)
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
+import Data.Text.Array qualified as A
+import Data.Text.Builder.Linear (Builder (..), runBuilderBS)
+import Data.Text.Builder.Linear.Core (appendExact)
+import Foreign.Ptr (castPtr)
 
+import Text.XML.Fast.Internal.Escape (escapeAttrWith, escapeTextWith)
 import Text.XML.Fast.Internal.HtmlEntities (htmlEntityTable)
 import Text.XML.Fast.Query (attr, ownText)
-import Text.XML.Fast.Render (escapeAttr, escapeText)
 import Text.XML.Fast.Types
 
 {- | 'defaultParseOptions' with 'htmlEntities' as the 'optExtraEntities'. It
@@ -111,26 +116,23 @@ Things to know:
 
 -- | A document as HTML, in UTF-8.
 renderHtml :: Document -> B.ByteString
-renderHtml = BL.toStrict . BB.toLazyByteString . renderHtmlBuilder
+renderHtml = runBuilderBS . document
 
 -- | An element as HTML, in UTF-8, without a doctype.
 renderHtmlElement :: Element -> B.ByteString
-renderHtmlElement = BL.toStrict . BB.toLazyByteString . renderHtmlElementBuilder
+renderHtmlElement = runBuilderBS . element outermost
 
-renderHtmlBuilder :: Document -> BB.Builder
-renderHtmlBuilder (Document pro root epi) =
+document :: Document -> Builder
+document (Document pro root epi) =
     "<!DOCTYPE html>\n"
         <> foldMap misc (prologBefore pro)
         <> foldMap misc (prologAfter pro)
-        <> renderHtmlElementBuilder root
+        <> element outermost root
         -- no line ends: after the root, HTML adds them to the body
         <> foldMap misc epi
   where
     misc (MiscComment c) = comment c
     misc (MiscInstruction _) = mempty
-
-renderHtmlElementBuilder :: Element -> BB.Builder
-renderHtmlElementBuilder = element (Context Html False)
 
 -- | Where an element is, as far as it changes how HTML reads it.
 data Context = Context
@@ -141,12 +143,16 @@ data Context = Context
     -}
     }
 
+outermost :: Context
+outermost = Context Html False
+
 -- | The vocabulary whose parsing rules apply.
 data Rules = Html | Svg | MathML
 
-element :: Context -> Element -> BB.Builder
+element :: Context -> Element -> Builder
 element ctx e@(Element n attrs kids) = case rules ctx of
     Html
+        | not (isSpecial n) -> tagged (content ctx)
         | name `S.member` voidElements -> emptyTag
         | name `S.member` unusedFallback -> tagged mempty
         | otherwise -> case name of
@@ -170,10 +176,10 @@ element ctx e@(Element n attrs kids) = case rules ctx of
         | otherwise -> embedded MathML
   where
     name = lower n
-    open t = "<" <> BB.byteString t <> foldMap attribute attrs
-    attribute (Attribute k v) = " " <> BB.byteString k <> "=\"" <> escapeAttr v <> "\""
+    open t = "<" <> string t <> foldMap attribute attrs
+    attribute (Attribute k v) = " " <> string k <> "=\"" <> escapeAttr v <> "\""
     emptyTag = open n <> "/>"
-    taggedAs t body = open t <> ">" <> body <> "</" <> BB.byteString t <> ">"
+    taggedAs t body = open t <> ">" <> body <> "</" <> string t <> ">"
     tagged = taggedAs n
     content c = foldMap (node c) kids
     preformatted t = taggedAs t (firstNewline (leadingText ctx kids) <> content ctx)
@@ -187,7 +193,7 @@ element ctx e@(Element n attrs kids) = case rules ctx of
     -- the end tags that the text of a script or style must not contain
     endTags = ("/" <> name) : ["/noscript" | inNoscript ctx]
 
-node :: Context -> Node -> BB.Builder
+node :: Context -> Node -> Builder
 node ctx = \case
     NodeElement e -> element ctx e
     NodeText t -> escapeText t
@@ -200,8 +206,8 @@ node ctx = \case
 {- | HTML ends a comment that starts with @>@ or @->@ right there. XML does
 not, so keep the comment from starting with them.
 -}
-comment :: B.ByteString -> BB.Builder
-comment c = "<!--" <> (if ">" `B.isPrefixOf` c || "->" `B.isPrefixOf` c then " " else mempty) <> BB.byteString c <> "-->"
+comment :: B.ByteString -> Builder
+comment c = "<!--" <> (if ">" `B.isPrefixOf` c || "->" `B.isPrefixOf` c then " " else mempty) <> string c <> "-->"
 
 -- | The non-empty pieces of text directly in an element.
 texts :: [Node] -> [B.ByteString]
@@ -222,20 +228,20 @@ leadingText ctx = \case
     _ -> B.empty
 
 -- | The line end to add before text that starts with one.
-firstNewline :: B.ByteString -> BB.Builder
+firstNewline :: B.ByteString -> Builder
 firstNewline t = if "\n" `B.isPrefixOf` t then "\n" else mempty
 
 {- | The text of a script, which must not contain these end tags. After a
 @\<!--@, as in old scripts that are wrapped in a comment, a @\<script>@
 makes HTML skip the next end tag, so it must not contain that either.
 -}
-scriptText :: [B.ByteString] -> B.ByteString -> BB.Builder
+scriptText :: [B.ByteString] -> B.ByteString -> Builder
 scriptText endTags t = escapeTags "u003C" endTags before <> escapeTags "u003C" ("script" : endTags) after
   where
     (before, after) = B.breakSubstring "<!--" t
 
 -- | The text of a style sheet, which must not contain these end tags.
-styleText :: [B.ByteString] -> B.ByteString -> BB.Builder
+styleText :: [B.ByteString] -> B.ByteString -> Builder
 styleText = escapeTags "3C "
 
 {- | Write text as it is, except for the @\<@ of these tags (in lower case,
@@ -243,15 +249,15 @@ without the @\<@), which becomes a backslash and @code@. A @\<@ that has a
 backslash already, as in @'\\\<\/script>'@, gets no second one: that would
 escape the first.
 -}
-escapeTags :: BB.Builder -> [B.ByteString] -> B.ByteString -> BB.Builder
+escapeTags :: Builder -> [B.ByteString] -> B.ByteString -> Builder
 escapeTags code tags = go
   where
     go t = case B.elemIndex 0x3C t of
-        Nothing -> BB.byteString t
+        Nothing -> string t
         Just i ->
             let (before, rest) = (B.take i t, B.drop (i + 1) t)
                 escape = (if escaped before then mempty else "\\") <> code
-             in BB.byteString before <> (if any (`isTag` rest) tags then escape else "<") <> go rest
+             in string before <> (if any (`isTag` rest) tags then escape else "<") <> go rest
     escaped before = odd (B.length (B.takeWhileEnd (== 0x5C) before))
 
 {- | Whether the text starts with this tag name, in any case, and the name ends
@@ -262,6 +268,20 @@ isTag tag t = lower name == tag && BC.any endsName (B.take 1 rest)
   where
     (name, rest) = B.splitAt (B.length tag) t
     endsName c = c `elem` [' ', '\t', '\n', '\f', '\r', '/', '>']
+
+{- | Whether HTML has its own rules for an element of this name. Nearly none
+have, and this tells so at once, without the name in lower case.
+-}
+isSpecial :: B.ByteString -> Bool
+isSpecial n = n `S.member` specialElements || B.any (\w -> w >= 0x41 && w <= 0x5A) n
+
+specialElements :: S.Set B.ByteString
+specialElements =
+    S.unions
+        [ voidElements
+        , unusedFallback
+        , S.fromList ["listing", "math", "noscript", "plaintext", "pre", "script", "style", "svg", "textarea", "title", "xmp"]
+        ]
 
 -- | Elements with content for browsers that do not know them.
 unusedFallback :: S.Set B.ByteString
@@ -275,3 +295,16 @@ voidElements =
 -- | ASCII text in lower case, as HTML compares names.
 lower :: B.ByteString -> B.ByteString
 lower = BC.map toLower
+
+escapeText, escapeAttr :: B.ByteString -> Builder
+escapeText = escapeTextWith string
+escapeAttr = escapeAttrWith string
+
+{- | The bytes as they are. The builder is meant for 'T.Text', but all that is
+taken out of it here is bytes.
+-}
+string :: B.ByteString -> Builder
+string s = Builder (\b -> appendExact (B.length s) copy b)
+  where
+    copy :: A.MArray s -> Int -> ST s ()
+    copy to i = unsafeIOToST (unsafeUseAsCStringLen s \(from, n) -> unsafeSTToIO (A.copyFromPointer to i (castPtr from) n))

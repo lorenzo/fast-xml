@@ -72,9 +72,11 @@ rules.
 
 | input | compact tree | tree | zenacy-html | tokens | tagsoup |
 |---|---|---|---|---|---|
-| table rows with attributes, 448 KB | 5.6 ms | 6.0 ms | 45 ms | 2.4 ms | 30 ms |
+| table rows with attributes, 448 KB | 5.3 ms | 5.5 ms | 45 ms | 2.4 ms | 30 ms |
 | prose, 384 KB | 1.6 ms | 1.8 ms | 53 ms | 0.8 ms | 22 ms |
-| the page of the standard linked above, 883 KB | 6.1 ms | 6.8 ms | 97 ms | 2.6 ms | 62 ms |
+| the page of the standard linked above, 883 KB | 5.8 ms | 6.5 ms | 97 ms | 2.5 ms | 62 ms |
+
+`renderHtml` writes these trees as HTML again in 2.8, 0.7 and 3.1 ms.
 
 ## License
 

@@ -1,4 +1,4 @@
-{- | Parsing and tokenizing pages, against zenacy-html, which
+{- | Parsing, rendering and tokenizing pages, against zenacy-html, which
 builds the same tree, and tagsoup, which makes tokens. With file names in @BENCH_HTML@,
 separated by spaces, those pages too.
 -}
@@ -15,6 +15,7 @@ import Zenacy.HTML qualified as Z
 import Text.HTML.Fast (docRoot, parse, textContent)
 import Text.HTML.Fast.Compact qualified as C
 import Text.HTML.Fast.Tokenizer (tokenize)
+import Text.XML.Fast.XHTML (renderHtml)
 
 main :: IO ()
 main = do
@@ -30,6 +31,7 @@ page name s =
         , bench "fast-html, compact tree" (whnf C.parse s)
         , bench "fast-html, tree, read" (whnf (B.length . textContent . docRoot . parse) s)
         , bench "fast-html, compact tree, read" (whnf (B.length . C.textContent . C.root . C.parse) s)
+        , env (pure (parse s)) (bench "renderHtml" . whnf (B.length . renderHtml))
         , bench "fast-html, tokens" (nf tokenize s)
         , bench "zenacy-html, tree" (whnf (size . Z.htmlParseEasy . TE.decodeUtf8Lenient) s)
         , bench "tagsoup, fast options" (whnf (total . TS.parseTagsOptions TS.parseOptionsFast) s)

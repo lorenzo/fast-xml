@@ -107,6 +107,7 @@ benchmark fast-html-bench
     , bytestring
     , deepseq
     , fast-html
+    , fast-xml
     , tagsoup
     , tasty-bench      >= 0.3
     , text

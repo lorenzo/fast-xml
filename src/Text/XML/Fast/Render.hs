@@ -23,8 +23,8 @@ module Text.XML.Fast.Render (
 import Data.ByteString qualified as B
 import Data.ByteString.Builder qualified as BB
 import Data.ByteString.Lazy qualified as BL
-import Data.Word (Word8)
 
+import Text.XML.Fast.Internal.Escape (escapeAttrWith, escapeTextWith)
 import Text.XML.Fast.Types
 
 render :: Document -> B.ByteString
@@ -103,35 +103,11 @@ cdata t0 = "<![CDATA[" <> go t0
 normalisation).
 -}
 escapeText :: B.ByteString -> BB.Builder
-escapeText = escapeWith needs esc
-  where
-    needs w = w == 0x26 || w == 0x3C || w == 0x3E || w == 0x0D
-    esc = \case
-        0x26 -> "&amp;"
-        0x3C -> "&lt;"
-        0x3E -> "&gt;"
-        _ -> "&#xD;"
+escapeText = escapeTextWith BB.byteString
 
 {- | Escape an attribute value for use between double quotes. Whitespace other
 than spaces is written as character references so that attribute value
 normalisation gives back the same value.
 -}
 escapeAttr :: B.ByteString -> BB.Builder
-escapeAttr = escapeWith needs esc
-  where
-    needs w = w == 0x26 || w == 0x3C || w == 0x22 || w == 0x09 || w == 0x0A || w == 0x0D
-    esc = \case
-        0x26 -> "&amp;"
-        0x3C -> "&lt;"
-        0x22 -> "&quot;"
-        0x09 -> "&#x9;"
-        0x0A -> "&#xA;"
-        _ -> "&#xD;"
-
-escapeWith :: (Word8 -> Bool) -> (Word8 -> BB.Builder) -> B.ByteString -> BB.Builder
-escapeWith needs esc = go
-  where
-    go s = case B.findIndex needs s of
-        Nothing -> BB.byteString s
-        Just i -> BB.byteString (B.take i s) <> esc (B.index s i) <> go (B.drop (i + 1) s)
-{-# INLINE escapeWith #-}
+escapeAttr = escapeAttrWith BB.byteString
