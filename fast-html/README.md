@@ -35,6 +35,7 @@ itself.
 | HTML out | [`renderHtml`](#changing-a-page-and-writing-it-back) in `Text.XML.Fast.XHTML`, from `fast-xml` |
 | tags and text, no tree | [`Text.HTML.Fast.Tokenizer`](#tokens): `tokenize` |
 | XHTML, as in EPUB, that may not be well-formed | [`parseWith`](#options), with `optXhtml` |
+| cells of a table that is not there | [`parseWith`](#options), with `optStrayCells` |
 | only the elements that the page has tags for | [`parseWith`](#options), with `optOmitImplied` |
 | `noscript` read as browsers with scripting do | [`parseWith`](#options), with `optScripting` |
 
@@ -169,6 +170,8 @@ chapter = H.parseWith H.defaultParseOptions { H.optXhtml = True, H.optOmitImplie
   whole page into the title.
 * **`optOmitImplied`** leaves out the `head`, `body`, `colgroup`, `tbody` and `tr` that HTML adds
   where the page has no tag for them. So you can tell `<table><tr>` from `<table><tbody><tr>`.
+* **`optStrayCells`** keeps `<td>`, `<tr>` and the like where there is no table, as in a piece that
+  was copied from one. HTML ignores these tags there, and `<td>Sum</td><td>10</td>` is just `Sum10`.
 * **`optMaxCopied`** is for pages that you do not trust. HTML repeats formatting elements that were
   not closed in each paragraph that follows, so a page of 30 KB can have a tree of millions of
   elements. This limits how many are repeated; no text is lost. The size of the page is a good limit:

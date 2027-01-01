@@ -7,6 +7,7 @@ module Text.HTML.Fast.Internal.Stack (
     newStack,
     Open (..),
     htmlKey,
+    Key,
     foreignKey,
     push,
     pop,
@@ -218,5 +219,5 @@ otherSpecial =
     , Listing, Main, Marquee, Menu, Meta, Nav, Noembed, Noframes, Noscript, Object, Ol, Param, Plaintext, Pre
     , Script, Search, Section, Select, Source, Style, Summary, Table, Tbody, Td, Template, Textarea, Tfoot, Th
     , Thead, Title, Tr, Track, Ul, Wbr, Xmp
-    , MathTextPoint, HtmlPoint, AnnotationXml
+    , MathTextPoint, HtmlPoint, AnnotationXml, Stray
     ]

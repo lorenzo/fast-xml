@@ -10,10 +10,13 @@
     CDATA sections as text, as XHTML has them.
   * `optOmitImplied` leaves out the `head`, `body`, `colgroup`, `tbody` and `tr`
     that HTML adds where the page has no tag for them.
+  * `optStrayCells` keeps `td`, `tr` and the other parts of a table where there is
+    no table.
   * `optMaxCopied` limits how often formatting elements are repeated, for pages
     that are made to have a huge tree.
 * `Text.HTML.Fast.Compact.parseWithOffsets` also gives where the tag of each
   element is in the page.
+* Pages parse a little faster.
 * Breaking: `ParseOptions` has more fields. Write
   `defaultParseOptions{optScripting = True}` for `ParseOptions True`.
 
