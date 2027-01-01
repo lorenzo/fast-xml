@@ -62,6 +62,10 @@ class Number a where
     toNumber :: a -> Int
     fromNumber :: Int -> a
 
+instance Number Int where
+    toNumber = id
+    fromNumber = id
+
 instance Number Bool where
     toNumber b = if b then 1 else 0
     fromNumber = (/= 0)
@@ -92,6 +96,10 @@ quirks = Field 7
 skipNewline = Field 8
 -- | Whether the page has no tag for the body, so far.
 bodyImplied = Field 9
+
+-- | How many elements and attributes were copied, for 'optMaxCopied'.
+copied :: Field Int
+copied = Field 10
 
 -- | What is in the document next to the root element.
 data Outside = Outside
@@ -462,7 +470,17 @@ valueOf n as = attrValue <$> find ((== n) . attrName) as
 
 -- | Add the attributes of a tag to an element that is there already.
 addTo :: El -> StartTag -> Build s ()
-addTo e s = attributes s >>= \as -> inTree \t -> addLater t as e
+addTo e s = attributes s >>= \as -> inTree \t -> addLater t as e >> startsWith t e (element s)
+
+-- | The same element again, without what is in it.
+copyOf :: El -> Build s El
+copyOf e = do
+    size <- (+ 1) <$> inTree (`countOf` e)
+    put copied . (+ size) =<< get copied
+    inTree (`copyElement` e)
+
+mayCopy :: Build s Bool
+mayCopy = asks (optMaxCopied . options) >>= maybe (pure True) \limit -> (< limit) <$> get copied
 
 notFramesetOk :: Build s ()
 notFramesetOk = put framesetOk False

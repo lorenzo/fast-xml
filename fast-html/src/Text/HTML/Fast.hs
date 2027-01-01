@@ -103,6 +103,6 @@ change, and keep all of it in memory: use 'copyElement', or
 
 The standard has pages repeat formatting elements that were not closed, in
 each paragraph that follows. A page made for it can so have a tree far
-larger than itself, or take seconds to parse. Limit the size of pages that
-you do not trust.
+larger than itself, or take seconds to parse. For pages that you do not
+trust, set @optMaxCopied@.
 -}
