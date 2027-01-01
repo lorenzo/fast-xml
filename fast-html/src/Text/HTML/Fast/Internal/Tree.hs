@@ -21,11 +21,11 @@ module Text.HTML.Fast.Internal.Tree (
     El (..),
     none,
     newElement,
+    newElementFor,
     addAttribute,
     dropRepeats,
     copyElement,
     countOf,
-    startsAt,
     startsWith,
     addLater,
     settle,
@@ -49,6 +49,8 @@ module Text.HTML.Fast.Internal.Tree (
     moveKids,
 
     -- * Records, for "Text.HTML.Fast.Internal.Output"
+    isElement,
+    startOf,
     parentSlot,
     prevSlot,
     nextSlot,
@@ -95,8 +97,6 @@ data Tree s = Tree
     -- ^ one number: how long the array of the compact DOM gets at most
     , later :: !(MutVar s (IM.IntMap Later))
     -- ^ by element
-    , starts :: !(Maybe (MutVar s (IM.IntMap Int)))
-    -- ^ by element, where its tag is in the input, if that is asked for
     }
 
 -- | The names that only this page has, with numbers from 'knownAtoms' on.
@@ -113,18 +113,18 @@ data Later = Later
     -- ^ of these, and of those of the start tag
     }
 
-newTree :: Bool -> B.ByteString -> ST s (Tree s)
-newTree wantsStarts s = do
+newTree :: B.ByteString -> ST s (Tree s)
+newTree s = do
     size <- newPrimArray 1
     writePrimArray size 0 0
-    Tree <$> newBuilder s <*> newMutVar (Names M.empty IM.empty) <*> pure size <*> newMutVar IM.empty <*> (if wantsStarts then Just <$> newMutVar IM.empty else pure Nothing)
+    Tree <$> newBuilder s <*> newMutVar (Names M.empty IM.empty) <*> pure size <*> newMutVar IM.empty
 
 --------------------------------------------------------------------------------
 -- Records
 --
 -- Each starts with these:
 --
---   0  the kind, as in the compact DOM
+--   0  the kind, as in the compact DOM, but for elements see 'startOf'
 --   1  the parent           \
 --   2  the sibling before it | -1 if there is none
 --   3  the sibling after it /
@@ -159,6 +159,17 @@ right after it, unless it is a copy of another element, or got more later.
 attributesSlot = 9
 countSlot = 10
 elementSize = 11
+
+{- | Whether a record that starts with this number is an element. Those start
+with 0, or with a negative number for where their tag is in the input, which
+so takes no room, and no time to speak of.
+-}
+isElement :: Int -> Bool
+isElement = (<= TagElement)
+
+-- | Where its tag is, or -1 if it has none, given the number that an element starts with.
+startOf :: Int -> Int
+startOf kind = negate kind - 1
 
 -- | The index of its record.
 newtype El = El Int
@@ -251,9 +262,17 @@ nameOf others (Atom a)
 
 -- | An HTML element without attributes, which is nowhere so far.
 newElement :: Tree s -> Atom -> ST s El
-newElement t a@(Atom name) = do
+newElement t = newElementAt t (-1)
+
+-- | One with this name, which is in its tag.
+newElementFor :: Tree s -> Raw -> ST s El
+newElementFor t n@(Raw _ name) = newElementAt t (inputOffset (buffers t) name - 1) =<< atomFor t n
+{-# INLINE newElementFor #-}
+
+newElementAt :: Tree s -> Int -> Atom -> ST s El
+newElementAt t !start a@(Atom name) = do
     (arr, i) <- newRecord t elementSize 5
-    writePrimArray arr i TagElement
+    writePrimArray arr i (negate start - 1)
     for_ [parentSlot, prevSlot, nextSlot, firstSlot, lastSlot, positionSlot] \k -> writePrimArray arr (i + k) (-1)
     writePrimArray arr (i + nameSlot) name
     writePrimArray arr (i + kindSlot) (kindOf HTML (tagOf a))
@@ -261,14 +280,11 @@ newElement t a@(Atom name) = do
     writePrimArray arr (i + countSlot) 0
     pure (El i)
 
--- | Note, if asked for, that the name in the tag of this element is here.
-startsAt :: Tree s -> El -> Raw -> ST s ()
-startsAt t (El i) (Raw _ name) = for_ (starts t) \ref -> modifyMutVar' ref (IM.insert i (inputOffset (buffers t) name - 1))
-
 -- | If the first has no tag so far, it is that of the second.
 startsWith :: Tree s -> El -> El -> ST s ()
-startsWith t (El i) (El from) = for_ (starts t) \ref ->
-    modifyMutVar' ref \m -> maybe m (\start -> IM.insertWith (\_ old -> old) i start m) (IM.lookup from m)
+startsWith t e from = do
+    kind <- readSlot t e 0
+    when (startOf kind < 0) (writeSlot t e 0 =<< readSlot t from 0)
 
 -- | Add one to the element that was made last.
 addAttribute :: Tree s -> El -> B.ByteString -> B.ByteString -> ST s ()
@@ -318,8 +334,7 @@ dropRepeats t e = do
 copyElement :: Tree s -> El -> ST s El
 copyElement t e = do
     new <- newElement t noAtom
-    for_ [nameSlot, kindSlot, attributesSlot, countSlot] \k -> readSlot t e k >>= writeSlot t new k
-    startsWith t new e
+    for_ [0, nameSlot, kindSlot, attributesSlot, countSlot] \k -> readSlot t e k >>= writeSlot t new k
     count <- readSlot t e countSlot
     willTake t (4 * count)
     pure new
@@ -411,13 +426,17 @@ data Place = Place !El !El
 
 -- | Put a node that has no parent somewhere.
 place :: Tree s -> Place -> El -> ST s ()
-place t (Place p@(El pi') before@(El bi)) x@(El xi) = do
-    writeSlot t x parentSlot pi'
-    El prev <- El <$> if before == none then readSlot t p lastSlot else readSlot t before prevSlot
-    writeSlot t x prevSlot prev
-    writeSlot t x nextSlot bi
-    if prev < 0 then writeSlot t p firstSlot xi else writeSlot t (El prev) nextSlot xi
-    if before == none then writeSlot t p lastSlot xi else writeSlot t before prevSlot xi
+place t (Place (El p) (El before)) (El x) = do
+    -- the array stays the same here, so get it only once
+    arr <- readMutVar (bNodes (buffers t))
+    let link i slot = writePrimArray arr (i + slot)
+        atEnd = before < 0
+    prev <- if atEnd then readPrimArray arr (p + lastSlot) else readPrimArray arr (before + prevSlot)
+    link x parentSlot p
+    link x prevSlot prev
+    link x nextSlot before
+    if prev < 0 then link p firstSlot x else link prev nextSlot x
+    if atEnd then link p lastSlot x else link before prevSlot x
 
 -- | Take a node out of its parent.
 detach :: Tree s -> El -> ST s ()
