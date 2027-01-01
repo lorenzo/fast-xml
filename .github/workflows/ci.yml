@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The compilers and systems that pandoc supports.
+  test:
+    name: ${{ matrix.os }}, GHC ${{ matrix.ghc }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        ghc: ['9.6', '9.8', '9.10', '9.12', '9.14']
+        include:
+          - { os: windows-latest, ghc: '9.10' }
+          - { os: macos-latest, ghc: '9.10' }
+          - { os: macos-latest, ghc: '9.14' }
+    steps:
+      # before any checkout: the tests are about line ends too
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: haskell-actions/setup@v2
+        id: setup
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: latest
+      - name: Fetch the W3C, html5lib and web platform tests
+        run: |
+          scripts/fetch-xmlts.sh
+          fast-html/scripts/fetch-tests.sh
+      - name: Plan
+        run: cabal build all --enable-tests --disable-benchmarks --dry-run
+      - uses: actions/cache@v6
+        with:
+          path: ${{ steps.setup.outputs.cabal-store }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.setup.outputs.ghc-version }}-${{ hashFiles('dist-newstyle/cache/plan.json') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-${{ steps.setup.outputs.ghc-version }}-
+      - name: Test
+        run: |
+          # names of tests have characters that the code page of Windows lacks
+          if [ "$RUNNER_OS" = Windows ]; then chcp.com 65001; fi
+          cabal test --enable-tests --disable-benchmarks \
+            fast-xml-test fast-html-test fast-xml-conduit-test fast-xml-streamly-test
+
+  # fast-html promises to work with every fast-xml 0.3 from 0.3.1 on.
+  oldest-fast-xml:
+    name: fast-html with fast-xml 0.3.1.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.12'
+          cabal-version: latest
+      - run: fast-html/scripts/fetch-tests.sh
+      - run: cabal test --project-file=cabal.project.oldest fast-html-test
+
+  # Checks that need the compiler that the records and the Core are for.
+  checks:
+    name: bounds, Core and costs
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.14.1'
+          cabal-version: latest
+      - name: Fetch the W3C, html5lib and web platform tests
+        run: |
+          scripts/fetch-xmlts.sh
+          fast-html/scripts/fetch-tests.sh
+      - name: Packages
+        run: |
+          cabal check
+          cd fast-html
+          cabal check
+      - name: Tests with bounds checks, and inspection of the Core
+        run: scripts/check.sh
+      # the date, as other versions of dependencies can allocate more or less
+      - name: Allocations
+        run: cabal bench --index-state=2027-01-01T00:00:00Z fast-xml-costs fast-html-costs
+      - name: Instructions, against the commit before
+        if: always()
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq valgrind
+          scripts/instructions.sh HEAD^1
+
+  # 32 bits, and no threads: pandoc runs in browsers too.
+  wasm:
+    name: WebAssembly
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install GHC for WebAssembly
+        run: |
+          git clone --depth 1 https://gitlab.haskell.org/haskell-wasm/ghc-wasm-meta.git "$RUNNER_TEMP/ghc-wasm-meta"
+          cd "$RUNNER_TEMP/ghc-wasm-meta"
+          FLAVOUR=9.12 ./setup.sh
+      - name: Fetch the W3C, html5lib and web platform tests
+        run: |
+          scripts/fetch-xmlts.sh
+          fast-html/scripts/fetch-tests.sh
+      - name: Test
+        run: scripts/test-wasm.sh
