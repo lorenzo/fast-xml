@@ -4,6 +4,10 @@
 
 {- | Hand-written scanning primitives on top of flatparse's internal
 representation. These are the hot loops of the parser.
+
+@fast-html@ uses 'firstFlagged', 'loadWord', 'peekByte', 'peekByteAt' and
+'skipBytes', which change only in a major release. All else here can change in
+any.
 -}
 module Text.XML.Fast.Internal.Prim (
     byteClass,

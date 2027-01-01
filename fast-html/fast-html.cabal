@@ -66,8 +66,7 @@ library
     , bytestring   >= 0.11.2 && < 0.13
     , containers   >= 0.6 && < 0.9
     , deepseq      >= 1.4 && < 1.7
-    -- its internal modules can change in any minor release
-    , fast-xml     >= 0.3.1 && < 0.3.2
+    , fast-xml     >= 0.3.1 && < 0.4
     , flatparse    >= 0.5.1 && < 0.6
     , primitive    >= 0.8 && < 0.10
     , text         >= 2.0 && < 2.2

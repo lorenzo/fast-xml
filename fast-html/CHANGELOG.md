@@ -17,6 +17,8 @@
 * `Text.HTML.Fast.Compact.parseWithOffsets` also gives where the tag of each
   element is in the page.
 * Pages parse a little faster.
+* It works with all versions of `fast-xml` from 0.3.1 up to 0.4, which keep what it
+  uses of their internal modules as it is.
 * Breaking: `ParseOptions` has more fields. Write
   `defaultParseOptions{optScripting = True}` for `ParseOptions True`.
 

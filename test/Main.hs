@@ -25,6 +25,7 @@ import Conformance (conformanceTests)
 import ExtraEntities (extraEntityTests)
 import Fuzz (fuzzTests)
 import Incremental (incrementalTests)
+import Layout (layoutTests)
 import Patterns (patternTests)
 import Review (reviewTests)
 import Streaming (streamingTests)
@@ -55,6 +56,7 @@ main = do
             , sax
             , compact
             , patternTests
+            , layoutTests
             , streamingTests
             , incr
             , ownership
