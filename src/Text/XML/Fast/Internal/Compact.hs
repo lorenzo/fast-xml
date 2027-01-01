@@ -2,7 +2,7 @@
 
 {- | How the compact DOM is stored, and the buffers it is built in. This is
 for "Text.XML.Fast.Compact" and for the package @fast-html@, which makes the
-same trees. It can change in any release.
+same trees. It can change in any minor release.
 -}
 module Text.XML.Fast.Internal.Compact (
     -- * Representation
