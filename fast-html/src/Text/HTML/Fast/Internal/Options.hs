@@ -7,18 +7,38 @@ module Text.HTML.Fast.Internal.Options (
 
 import Data.ByteString (ByteString)
 
-newtype ParseOptions = ParseOptions
-    { optScripting :: Bool
+-- | Take 'defaultParseOptions' and change what you need: more may come.
+data ParseOptions = ParseOptions
+    { optScripting :: !Bool
     {- ^ Whether to read the page as a browser that runs scripts does. The
     content of a @noscript@ is then one piece of text. Scripts are never
     run.
     -}
+    , optOmitImplied :: !Bool
+    {- ^ Whether to leave out the elements that HTML adds where the page has no
+    tag for them: @head@, @body@, @colgroup@, @tbody@ and @tr@. What is in
+    them takes their place. So @\<table>\<tr>@ gives a @tr@ right in the
+    @table@, while @\<table>\<tbody>\<tr>@ keeps its @tbody@. The root is
+    always an @html@ element.
+    -}
+    , optXhtml :: !Bool
+    {- ^ Whether to read some things as XHTML has them, for pages that were
+    written as XML but may not be well-formed:
+
+    * @\<title/>@ and @\<a id="x"/>@ are elements without content. In HTML, the
+      @/@ means nothing there, and what follows goes inside them.
+    * @\<![CDATA[...]]>@ is text everywhere. In HTML, it is a comment outside
+      of @svg@ and @math@.
+
+    All else is as in HTML. For XHTML that is well-formed, there is
+    "Text.XML.Fast.XHTML".
+    -}
     }
     deriving (Eq, Show)
 
--- | Scripting is off, so that what is in a @noscript@ is part of the tree.
+-- | All of them off: what the standard says for a browser without scripting.
 defaultParseOptions :: ParseOptions
-defaultParseOptions = ParseOptions{optScripting = False}
+defaultParseOptions = ParseOptions{optScripting = False, optOmitImplied = False, optXhtml = False}
 
 -- | The name of the element that a fragment is for.
 data Context

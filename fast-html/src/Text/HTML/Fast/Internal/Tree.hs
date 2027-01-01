@@ -42,6 +42,7 @@ module Text.HTML.Fast.Internal.Tree (
     placeText,
     placeNote,
     detach,
+    unwrap,
     moveKids,
 
     -- * Records, for "Text.HTML.Fast.Internal.Output"
@@ -78,7 +79,7 @@ import Data.Set qualified as S
 import Data.Traversable (for)
 import Foreign.Storable (sizeOf)
 
-import Text.HTML.Fast.Internal.Foreign (Namespace (..))
+import Text.HTML.Fast.Foreign (Namespace (..))
 import Text.HTML.Fast.Internal.Lexer (Raw, rawName)
 import Text.HTML.Fast.Internal.Tag
 import Text.XML.Fast.Internal.Compact
@@ -421,6 +422,20 @@ moveKids t from to@(El toI) = do
             writeSlot t (El i) parentSlot toI
             go =<< readSlot t (El i) nextSlot
     go first
+
+-- | Put what is in an element in its place, if it is in the tree.
+unwrap :: Tree s -> El -> ST s ()
+unwrap t e = do
+    p <- parentOf t e
+    unless (p == none) do
+        before <- El <$> readSlot t e nextSlot
+        kids <- El <$> readSlot t e firstSlot
+        detach t e
+        let go kid = unless (kid == none) do
+                next <- El <$> readSlot t kid nextSlot
+                place t (Place p before) kid
+                go next
+        go kids
 
 placeText :: Tree s -> Place -> B.ByteString -> ST s ()
 placeText t p = placeString t p TagText

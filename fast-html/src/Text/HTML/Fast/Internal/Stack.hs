@@ -30,7 +30,7 @@ import Data.Foldable (for_)
 import Data.Primitive.MutVar
 import Data.Primitive.PrimArray
 
-import Text.HTML.Fast.Internal.Foreign (Namespace (..))
+import Text.HTML.Fast.Foreign (Namespace (..))
 import Text.HTML.Fast.Internal.Tag
 import Text.HTML.Fast.Internal.Tree
 

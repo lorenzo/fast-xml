@@ -16,9 +16,10 @@ import Data.Primitive.MutVar
 import Data.Primitive.PrimArray
 
 import Text.HTML.Fast.Internal.Chars (lowerCase)
-import Text.HTML.Fast.Internal.Foreign
+import Text.HTML.Fast.Foreign
 import Text.HTML.Fast.Internal.Formatting (Formatting)
 import Text.HTML.Fast.Internal.Lexer
+import Text.HTML.Fast.Internal.Options (ParseOptions (..))
 import Text.HTML.Fast.Internal.Stack hiding (pop, push)
 import Text.HTML.Fast.Internal.Stack qualified as Stack
 import Text.HTML.Fast.Internal.Tag
@@ -32,7 +33,9 @@ import Text.XML.Fast.Types (Attribute (..), Doctype, Misc)
 type Build s = ReaderT (Env s) (ST s)
 
 data Env s = Env
-    { scripting :: !Bool
+    { options :: !ParseOptions
+    , htmlMarkup :: !Mode
+    -- ^ how to read the content of HTML elements
     , tree :: !(Tree s)
     , stack :: !(Stack s)
     , rootElement :: !El
@@ -45,7 +48,12 @@ data Env s = Env
     , textOnly :: !(MutVar s (Maybe Mode))
     -- ^ how to read the input, in an element that has only text
     , outside :: !(MutVar s Outside)
+    , implied :: !(MutVar s [El])
+    -- ^ for 'optOmitImplied': the elements to leave out, except for the body
     }
+
+scripting :: Env s -> Bool
+scripting = optScripting . options
 
 -- | A variable that is a number.
 newtype Field a = Field Int
@@ -76,12 +84,14 @@ bodyElement = Field 2
 headElement = Field 3
 formElement = Field 4
 
-framesetOk, fosterParenting, quirks, skipNewline :: Field Bool
+framesetOk, fosterParenting, quirks, skipNewline, bodyImplied :: Field Bool
 framesetOk = Field 5
 fosterParenting = Field 6
 quirks = Field 7
 -- | Whether to ignore a line end if that comes next.
 skipNewline = Field 8
+-- | Whether the page has no tag for the body, so far.
+bodyImplied = Field 9
 
 -- | What is in the document next to the root element.
 data Outside = Outside
@@ -298,12 +308,12 @@ generateImpliedEndTags ts = do
     t <- currentTag
     when (t `member` ts) (pop >> generateImpliedEndTags ts)
 
-implied, impliedThoroughly :: TagSet
-implied = tags impliedTags
-impliedThoroughly = tags (impliedTags ++ [Caption, Colgroup, Tbody, Td, Tfoot, Th, Thead, Tr])
+endImplied, endImpliedThoroughly :: TagSet
+endImplied = tags impliedTags
+endImpliedThoroughly = tags (impliedTags ++ [Caption, Colgroup, Tbody, Td, Tfoot, Th, Thead, Tr])
 
 except :: Tag -> TagSet
-except t = without t implied
+except t = without t endImplied
 
 impliedTags :: [Tag]
 impliedTags = [Dd, Dt, Li, Optgroup, Option, P, Rb, Rp, Rt, Rtc]
@@ -345,6 +355,14 @@ bare :: Tag -> Build s StartTag
 bare t = do
     e <- inTree (`newElement` atomOf t)
     pure (StartTag t e False)
+
+-- | The same, for an element that the page need not have a tag for.
+impliedTag :: Tag -> Build s StartTag
+impliedTag t = do
+    s <- bare t
+    omit <- asks (optOmitImplied . options)
+    when omit (modify implied (element s :))
+    pure s
 
 -- | The appropriate place for inserting a node.
 insertionPlace :: Build s Place

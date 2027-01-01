@@ -61,7 +61,7 @@ parse :: ByteString -> Document
 parse = parseWith defaultParseOptions
 
 parseWith :: ParseOptions -> ByteString -> Document
-parseWith opts = buildDocument ordinaryOutput (optScripting opts) . preprocess
+parseWith opts = buildDocument ordinaryOutput opts . preprocess
 
 {- | Parse HTML that is not a whole page, like @innerHTML@ of this element does.
 
@@ -78,14 +78,14 @@ parseFragment :: Context -> ByteString -> [Node]
 parseFragment = parseFragmentWith defaultParseOptions
 
 parseFragmentWith :: ParseOptions -> Context -> ByteString -> [Node]
-parseFragmentWith opts ctx = elementChildren . docRoot . buildFragment ordinaryOutput (optScripting opts) ctx . preprocess
+parseFragmentWith opts ctx = elementChildren . docRoot . buildFragment ordinaryOutput opts ctx . preprocess
 
 {- $tree
 #tree#
 How a page becomes one of these:
 
 * There is always an @html@ element with a @head@, and a @body@ or @frameset@,
-  whether or not the page has tags for them.
+  whether or not the page has tags for them, unless you set @optOmitImplied@.
 * Elements and attributes have the names that the standard gives them: in
   lower case, except for some in SVG and MathML, such as @foreignObject@ and
   @viewBox@.

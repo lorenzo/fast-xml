@@ -24,10 +24,10 @@ import FlatParse.Stateful (ParserST, liftST, runParserST)
 
 import Text.HTML.Fast.Internal.Build
 import Text.HTML.Fast.Internal.Chars (isSpace, lowerCase, replaceNul)
-import Text.HTML.Fast.Internal.Foreign
+import Text.HTML.Fast.Foreign
 import Text.HTML.Fast.Internal.Formatting
 import Text.HTML.Fast.Internal.Lexer
-import Text.HTML.Fast.Internal.Options (Context (..))
+import Text.HTML.Fast.Internal.Options (Context (..), ParseOptions (..))
 import Text.HTML.Fast.Internal.Output
 import Text.HTML.Fast.Internal.Quirks (isQuirky)
 import Text.HTML.Fast.Internal.Stack hiding (pop, push)
@@ -40,30 +40,32 @@ import Text.XML.Fast.Types (Attribute (..), Doctype (Doctype), ExternalID (..), 
 -- Running it
 
 -- | The input is that of 'Text.HTML.Fast.Tokenizer.preprocess'.
-buildDocument :: Output a -> Bool -> B.ByteString -> a
-buildDocument (Output result) scripts s = runST do
+buildDocument :: Output a -> ParseOptions -> B.ByteString -> a
+buildDocument (Output result) opts s = runST do
     t <- newTree s
-    env <- newEnv scripts t none
+    env <- newEnv opts t none
     parseWith env s
+    runReaderT omitImplied env
     o <- readMutVar (outside env)
     let prolog = Prolog Nothing (reverse (beforeDoctype o)) (theDoctype o) (reverse (beforeRoot o))
     result t (rootElement env) prolog (reverse (afterRoot o))
 
 -- | The content of this element. It comes in an @html@ element.
-buildFragment :: Output a -> Bool -> Context -> B.ByteString -> a
-buildFragment (Output result) scripts ctxName s = runST do
+buildFragment :: Output a -> ParseOptions -> Context -> B.ByteString -> a
+buildFragment (Output result) opts ctxName s = runST do
     t <- newTree s
     a <- atomFor t (Raw False n)
     ctx <- newElement t a
     let kind = if ns == HTML then tagOf a else foreignTag ns n []
     setKind t ctx ns kind a
-    env <- newEnv scripts t ctx
+    env <- newEnv opts t ctx
     flip runReaderT env do
         when (kind == Template) (setRef templateModes [InTemplate])
         when (kind == Form) (put formElement ctx)
-        when (ns == HTML) (setRef textOnly (withoutEnd <$> textMode scripts kind))
+        when (ns == HTML) (setRef textOnly (withoutEnd <$> textMode (optScripting opts) kind))
         resetInsertionMode
     parseWith env s
+    runReaderT omitImplied env
     result t (rootElement env) (Prolog Nothing [] Nothing []) []
   where
     (ns, n) = case ctxName of
@@ -76,24 +78,35 @@ buildFragment (Output result) scripts ctxName s = runST do
         ScriptText _ -> ScriptText Nothing
         m -> m
 
-newEnv :: Bool -> Tree s -> El -> ST s (Env s)
-newEnv scripts t ctx = do
+newEnv :: ParseOptions -> Tree s -> El -> ST s (Env s)
+newEnv opts t ctx = do
     root <- newElement t (atomOf Html)
     st <- newStack
     Stack.push t st (Open root (htmlKey (atomOf Html)))
-    fs <- newPrimArray 9
-    setPrimArray fs 0 9 0
+    fs <- newPrimArray 10
+    setPrimArray fs 0 10 0
     env <-
-        Env scripts t st root ctx fs
+        Env opts (if optXhtml opts then ForeignMarkup else Markup) t st root ctx fs
             <$> newMutVar []
             <*> newMutVar noFormatting
             <*> newMutVar Nothing
             <*> newMutVar (Outside [] Nothing [] [])
+            <*> newMutVar []
     flip runReaderT env do
         switchTo Initial
         for_ [bodyElement, headElement, formElement] (`put` none)
         put framesetOk True
     pure env
+
+-- | For 'optOmitImplied', after all else.
+omitImplied :: Build s ()
+omitImplied = do
+    getRef implied >>= mapM_ (\e -> inTree (`unwrap` e))
+    omit <- asks (optOmitImplied . options)
+    noTag <- get bodyImplied
+    when (omit && noTag) do
+        body <- get bodyElement
+        with body \e -> inTree (`unwrap` e)
 
 -- | Read all of the input. The parser and the rules run in turns, a token at a time.
 parseWith :: Env s -> B.ByteString -> ST s ()
@@ -113,7 +126,9 @@ run env = go
                     Attributes _ closing -> do
                         build (inTree (`dropRepeats` e))
                         t <- build (tagAt e)
-                        next (Start (StartTag t e closing))
+                        step (Start (StartTag t e closing))
+                        when (closing && optXhtml (options env)) (build (endAtOnce t e))
+                        go
                     Unfinished -> finish
             EndOf n ->
                 attributesWith (\_ _ _ -> pure ()) () >>= \case
@@ -129,8 +144,21 @@ run env = go
             InstructionOf target x -> next (Note (MiscInstruction (Instruction target x)))
             DoctypeOf d -> next (DoctypeInput d)
             InputEnd -> finish
-    next input = build (put skipNewline False >> dispatch input) >> go
+    next input = step input >> go
+    step input = build (put skipNewline False >> dispatch input)
     finish = build (dispatch EndOfFile)
+
+{- | For 'optXhtml': the end tag of an element that has none, unless it is one
+that is never open, such as a @br@, or was ignored.
+-}
+endAtOnce :: Tag -> El -> Build s ()
+endAtOnce t e = whenM (isOpen e) do
+    name <- inTree (`elName` e)
+    dispatch (End t name)
+    -- after a plaintext, which no end tag can end in HTML
+    setRef textOnly Nothing
+    put skipNewline False
+{-# NOINLINE endAtOnce #-}
 
 inputMode :: Build s Mode
 inputMode =
@@ -138,7 +166,7 @@ inputMode =
         Just mode -> pure mode
         Nothing -> do
             ns <- namespaceOf =<< adjustedCurrent
-            pure (if ns == HTML then Markup else ForeignMarkup)
+            if ns == HTML then asks htmlMarkup else pure ForeignMarkup
 
 -- | The tree construction dispatcher.
 dispatch :: Input -> Build s ()
@@ -352,14 +380,14 @@ beforeHtml = \case
 
 beforeHead :: Input -> Build s ()
 beforeHead = \case
-    Chars t -> withoutSpace t (start =<< bare Head) process
+    Chars t -> withoutSpace t (start =<< impliedTag Head) process
     Note m -> insertNote m
     DoctypeInput _ -> pure ()
     input@(Start s)
         | tag s == Html -> inBody input
         | tag s == Head -> start s
     End t _ | t `notElem` [Head, Body, Html, Br] -> pure ()
-    input -> (start =<< bare Head) >> process input
+    input -> (start =<< impliedTag Head) >> process input
   where
     start s = do
         put headElement =<< insertHtml s
@@ -390,7 +418,7 @@ inHead = \case
         | t `elem` [Body, Html, Br] -> leave >> process input
         | t == Template -> do
             whenM isTemplateOpen do
-                generateImpliedEndTags impliedThoroughly
+                generateImpliedEndTags endImpliedThoroughly
                 closeTemplate
         | otherwise -> pure ()
     EndOfFile -> leave >> process EndOfFile
@@ -439,7 +467,7 @@ afterHead = \case
         | t `notElem` [Body, Html, Br] -> pure ()
     input -> noBody >> process input
   where
-    noBody = (body =<< bare Body) >> put framesetOk True
+    noBody = (body =<< bare Body) >> put framesetOk True >> put bodyImplied True
     body s = do
         put bodyElement =<< insertHtml s
         switchTo InBody
@@ -476,6 +504,7 @@ startInBody s
         with body \_ -> do
             notFramesetOk
             addTo body s
+            put bodyImplied False
     | is Frameset = do
         ok <- get framesetOk
         body <- get bodyElement
@@ -511,7 +540,7 @@ startInBody s
         setRef textOnly (Just PlainText)
     | is Button = do
         whenM (isInScope Button) do
-            generateImpliedEndTags implied
+            generateImpliedEndTags endImplied
             popThrough [Button]
         ordinary
         notFramesetOk
@@ -545,7 +574,7 @@ startInBody s
     | among (tags [Param, Source, Track]) = insertVoid (element s)
     | is Hr = do
         closeP
-        whenM (isInScope Select) (generateImpliedEndTags implied)
+        whenM (isInScope Select) (generateImpliedEndTags endImplied)
         insertVoid (element s)
         notFramesetOk
     | is Image = do
@@ -570,11 +599,11 @@ startInBody s
         select <- isInScope Select
         t <- currentTag
         if
-            | select -> generateImpliedEndTags (if is Option then except Optgroup else implied)
+            | select -> generateImpliedEndTags (if is Option then except Optgroup else endImplied)
             | t == Option -> pop
             | otherwise -> pure ()
         ordinary
-    | among (tags [Rb, Rtc]) = inRuby implied
+    | among (tags [Rb, Rtc]) = inRuby endImplied
     | among (tags [Rp, Rt]) = inRuby (except Rtc)
     | is Math = reconstruct >> insertForeign MathML s
     | is Svg = reconstruct >> insertForeign SVG s
@@ -638,11 +667,11 @@ endInBody t n
         whenM (isInScope Body) do
             switchTo AfterBody
             when (t == Html) (process (End t n))
-    | t `member` closedInScope = whenM (isInScope t) (close implied [t])
+    | t `member` closedInScope = whenM (isInScope t) (close endImplied [t])
     | t == Form = do
         template <- inTemplateContents
         if template
-            then whenM (isInScope Form) (close implied [Form])
+            then whenM (isInScope Form) (close endImplied [Form])
             else do
                 form <- get formElement
                 put formElement none
@@ -650,18 +679,18 @@ endInBody t n
                     at <- inTree (`position` e)
                     start <- onStack (`bound` Scope)
                     when (at >= start) do
-                        generateImpliedEndTags implied
+                        generateImpliedEndTags endImplied
                         removeEl e
     | t == P = do
         unlessM isPInButtonScope (insertHtml_ =<< bare P)
         closeP
     | t == Li = whenM (isInListItemScope Li) (close (except Li) [Li])
     | t `elem` [Dd, Dt] = whenM (isInScope t) (close (except t) [t])
-    | t `member` headingSet = whenM (isAnyInScope headings) (close implied headings)
+    | t `member` headingSet = whenM (isAnyInScope headings) (close endImplied headings)
     | t `member` formattingTags = adoptionAgency t
     | t `elem` [Applet, Marquee, Object] = do
         whenM (isInScope t) do
-            close implied [t]
+            close endImplied [t]
             modify formatting clearToMarker
     | t == Br = startInBody =<< bare Br
     | otherwise = anyOtherEndTag n
@@ -706,9 +735,9 @@ inTable input = case input of
             insertHtml_ s
             switchTo InCaption
         | tag s == Colgroup -> columnGroup s
-        | tag s == Col -> (columnGroup =<< bare Colgroup) >> process input
+        | tag s == Col -> (columnGroup =<< impliedTag Colgroup) >> process input
         | tag s `elem` sections -> section s
-        | tag s `elem` [Td, Th, Tr] -> (section =<< bare Tbody) >> process input
+        | tag s `elem` [Td, Th, Tr] -> (section =<< impliedTag Tbody) >> process input
         | tag s == Table -> closeTable (process input)
         | tag s `elem` [Style, Script, Template] -> inHead input
         | tag s == Input -> do
@@ -755,7 +784,7 @@ inCaption input = case input of
   where
     close next = do
         whenM (isInTableScope Caption) do
-            generateImpliedEndTags implied
+            generateImpliedEndTags endImplied
             popThrough [Caption]
             modify formatting clearToMarker
             switchTo InTable
@@ -797,7 +826,7 @@ inTableBody :: Input -> Build s ()
 inTableBody input = case input of
     Start s
         | tag s == Tr -> row s
-        | tag s `elem` [Th, Td] -> (row =<< bare Tr) >> process input
+        | tag s `elem` [Th, Td] -> (row =<< impliedTag Tr) >> process input
         | tag s `elem` [Caption, Col, Colgroup, Tbody, Tfoot, Thead] ->
             whenM (isAnyInTableScope sections) (leave >> process input)
     End t _
@@ -847,7 +876,7 @@ inCell input = case input of
     _ -> inBody input
   where
     close ts = do
-        generateImpliedEndTags implied
+        generateImpliedEndTags endImplied
         popThrough ts
         modify formatting clearToMarker
         switchTo InRow

@@ -51,11 +51,11 @@ parse :: ByteString -> Document
 parse = parseWith defaultParseOptions
 
 parseWith :: ParseOptions -> ByteString -> Document
-parseWith opts = buildDocument compactOutput (optScripting opts) . preprocess
+parseWith opts = buildDocument compactOutput opts . preprocess
 
 -- | Parse HTML that is not a whole page, as 'Text.HTML.Fast.parseFragment' does.
 parseFragment :: Context -> ByteString -> [Node]
 parseFragment = parseFragmentWith defaultParseOptions
 
 parseFragmentWith :: ParseOptions -> Context -> ByteString -> [Node]
-parseFragmentWith opts ctx = children . root . buildFragment compactOutput (optScripting opts) ctx . preprocess
+parseFragmentWith opts ctx = children . root . buildFragment compactOutput opts ctx . preprocess

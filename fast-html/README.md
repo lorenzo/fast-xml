@@ -34,7 +34,9 @@ itself.
 | a piece of HTML, such as a comment from a form | [`parseFragment`](#fragments) |
 | HTML out | [`renderHtml`](#changing-a-page-and-writing-it-back) in `Text.XML.Fast.XHTML`, from `fast-xml` |
 | tags and text, no tree | [`Text.HTML.Fast.Tokenizer`](#tokens): `tokenize` |
-| `noscript` read as browsers with scripting do | `parseWith`, with `optScripting` |
+| XHTML, as in EPUB, that may not be well-formed | [`parseWith`](#options), with `optXhtml` |
+| only the elements that the page has tags for | [`parseWith`](#options), with `optOmitImplied` |
+| `noscript` read as browsers with scripting do | [`parseWith`](#options), with `optScripting` |
 
 The examples assume `OverloadedStrings`, and `import qualified Data.ByteString as B`.
 
@@ -145,6 +147,30 @@ plainText comment = H.toText (H.textContent (H.Element "div" [] nodes))
 The first argument is the element that the HTML goes in, and it matters: `<td>1` is a cell in
 `InHtml "tr"`, and only the text `1` in `InHtml "div"`. If in doubt, take `InHtml "body"`.
 
+## Options
+
+`parseWith` and `parseFragmentWith` take options, for both trees. All are off by default, which is
+what the standard says.
+
+```haskell
+import qualified Text.HTML.Fast as H
+import Text.XML.Fast.XHTML (renderHtmlElement)
+
+-- a chapter of an EPUB
+chapter :: B.ByteString -> H.Document
+chapter = H.parseWith H.defaultParseOptions { H.optXhtml = True, H.optOmitImplied = True }
+
+-- >>> renderHtmlElement (H.docRoot (chapter "<p><a id='p1'/>One</p><table><tr><td>1</td></tr></table>"))
+-- "<html><p><a id=\"p1\"></a>One</p><table><tr><td>1</td></tr></table></html>"
+```
+
+* **`optXhtml`** has `<a id="p1"/>` and `<title/>` as elements without content, and CDATA sections
+  as text. In HTML the `/` means nothing there, so what follows would go inside the link, and the
+  whole page into the title.
+* **`optOmitImplied`** leaves out the `head`, `body`, `colgroup`, `tbody` and `tr` that HTML adds
+  where the page has no tag for them. So you can tell `<table><tr>` from `<table><tbody><tr>`.
+* **`optScripting`** makes the content of a `noscript` one piece of text.
+
 ## Changing a page and writing it back
 
 The ordinary tree is ordinary data. `renderHtml` writes it as HTML, and `renderHtmlElement` a part
@@ -211,7 +237,9 @@ title page = listToMaybe [t | (StartTag "title" _ _, Text t) <- zip tokens (drop
 -- Just "Tea & cake"
 ```
 
-Tokens are as in the page: end tags can be missing or misplaced.
+Tokens are as in the page: end tags can be missing or misplaced. Their names are in lower case, also
+in SVG: `Text.HTML.Fast.Foreign` has the names as SVG and MathML write them, such as `viewBox`, for
+when you write tokens out again.
 
 ## Text and encodings
 
@@ -235,7 +263,8 @@ latin1Text = H.toText . H.textContent . H.docRoot . H.parse . TE.encodeUtf8 . TE
 
 ## What to know
 
-* **There is always an `html` with a `head` and a `body`** (or `frameset`), even for an empty page.
+* **There is always an `html` with a `head` and a `body`** (or `frameset`), even for an empty page,
+  unless you set [`optOmitImplied`](#options).
   Elements that are out of place move, as they do in browsers: text right in a `table` ends up
   before it.
 * **There are no namespaces.** Whether an element is of SVG or MathML follows from where it is. What

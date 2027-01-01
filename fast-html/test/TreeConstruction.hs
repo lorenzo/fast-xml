@@ -57,8 +57,8 @@ check c = mapM_ run scripting
         (_, Just _) -> [False]
         _ -> [False, True]
     input = section "data" c
-    run s = assertEqual (show s ++ ", " ++ show input) (trim (section "document" c)) (trim (actual (ParseOptions s)))
-        >> assertEqual "the compact tree" (ordinary (ParseOptions s)) (fromCompact (ParseOptions s))
+    run s = assertEqual (show s ++ ", " ++ show input) (trim (section "document" c)) (trim (actual (defaultParseOptions{optScripting = s})))
+        >> assertEqual "the compact tree" (ordinary (defaultParseOptions{optScripting = s})) (fromCompact (defaultParseOptions{optScripting = s}))
     ordinary opts = maybe (Left (parseWith opts input)) (\x -> Right (parseFragmentWith opts x input)) fragment
     fromCompact opts = maybe (Left (C.toDocument (C.parseWith opts input))) (\x -> Right (map C.toNode (C.parseFragmentWith opts x input))) fragment
     fragment =
