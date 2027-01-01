@@ -186,6 +186,7 @@ benchmark fast-xml-bench
   type:             exitcode-stdio-1.0
   hs-source-dirs:   bench
   main-is:          Main.hs
+  other-modules:    Documents
   ghc-options:      -rtsopts "-with-rtsopts=-A64m"
   build-depends:
       base < 5
@@ -197,3 +198,18 @@ benchmark fast-xml-bench
     , xeno
     , xml
     , xml-conduit
+
+-- Checks allocations and instructions against bench/costs.record. To write that
+-- again: LYNCEUS_ACCEPT=1 cabal bench fast-xml-costs
+benchmark fast-xml-costs
+  import:           shared
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   bench
+  main-is:          Costs.hs
+  other-modules:    Documents
+  ghc-options:      -rtsopts "-with-rtsopts=-A1g -O1g -C1000 -T"
+  build-depends:
+      base < 5
+    , bytestring
+    , fast-xml
+    , lynceus          >= 0.0.1 && < 0.1

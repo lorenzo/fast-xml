@@ -99,6 +99,7 @@ benchmark fast-html-bench
   type:             exitcode-stdio-1.0
   hs-source-dirs:   bench
   main-is:          Main.hs
+  other-modules:    Pages
   ghc-options:      -rtsopts "-with-rtsopts=-A64m"
   build-depends:
       base < 5
@@ -111,3 +112,19 @@ benchmark fast-html-bench
     , tasty-bench      >= 0.3
     , text
     , zenacy-html
+
+-- Checks allocations and instructions against bench/costs.record. To write that
+-- again: LYNCEUS_ACCEPT=1 cabal bench fast-html-costs
+benchmark fast-html-costs
+  import:           shared
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   bench
+  main-is:          Costs.hs
+  other-modules:    Pages
+  ghc-options:      -rtsopts "-with-rtsopts=-A1g -O1g -C1000 -T"
+  build-depends:
+      base < 5
+    , bytestring
+    , fast-html
+    , fast-xml
+    , lynceus          >= 0.0.1 && < 0.1

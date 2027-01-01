@@ -23,6 +23,8 @@ import Text.HTML.Fast.Compact qualified as C
 import Text.HTML.Fast.Tokenizer (tokenize)
 import Text.XML.Fast.XHTML (renderHtml)
 
+import Pages (markup, prose)
+
 main :: IO ()
 main = do
     files <- maybe [] words <$> lookupEnv "BENCH_HTML"
@@ -96,7 +98,3 @@ toBlaze = \case
     Tree n isVoid as kids -> foldl with (if isVoid then Blaze.customLeaf (Blaze.textTag n) False else Blaze.customParent (Blaze.textTag n) (foldMap toBlaze kids)) as
   where
     with m (a, v) = m Blaze.! Blaze.customAttribute (Blaze.textTag a) (Blaze.textValue v)
-
-markup, prose :: B.ByteString
-markup = "<table>" <> B.concat (replicate 4000 "<tr class=\"row odd\"><td id=c1><a href=\"/item?id=1&amp;p=2\" title='An item'>Item</a></td><td>12.50<br></td></tr>\n")
-prose = B.concat (replicate 2000 "<p>It was the best of times, it was the worst of times, it was the age of wisdom&mdash;it was the age of <em>foolishness</em>, it was the epoch of belief, it was the epoch of incredulity.</p>\n")
