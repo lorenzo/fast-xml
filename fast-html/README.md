@@ -18,11 +18,13 @@ links page =
 ```
 
 The tree is that of [`fast-xml`](https://github.com/lorenzo/fast-xml), with the same functions for
-queries. For XHTML that is well-formed XML, use `fast-xml` itself.
+queries. `Text.HTML.Fast.Compact` makes its compact tree instead, which is one array of numbers that
+refer to the input. For XHTML that is well-formed XML, use `fast-xml` itself.
 
 | To | Use |
 |---|---|
 | parse a page | `parse` |
+| parse a page faster, in less memory, to read from it | `parse` in `Text.HTML.Fast.Compact` |
 | parse a piece of HTML, such as a comment from a form | `parseFragment (InHtml "body")` |
 | read `noscript` as browsers with scripting do | `parseWith`, with `optScripting` |
 | write a page as HTML again, without `<?...>` and the text in an `iframe` | `renderHtml` in `Text.XML.Fast.XHTML` |
@@ -36,7 +38,8 @@ queries. For XHTML that is well-formed XML, use `fast-xml` itself.
 * **There are no namespaces.** Whether an element is of SVG or MathML follows from where it is. What
   is in a `template` are its children.
 * **Strings keep the input alive.** They are UTF-8 slices of it where nothing had to change. Use
-  `copyElement` or `Data.ByteString.copy` on what you keep for long.
+  `copyElement` or `Data.ByteString.copy` on what you keep for long. Strings that did change, such
+  as those with references, can share a buffer in the same way.
 * **The input is taken to be UTF-8.** What is not valid becomes U+FFFD. `<meta charset>` is not
   looked at: convert pages in other encodings first.
 * **Limit the size of pages you do not trust.** The standard repeats formatting elements that were
@@ -67,11 +70,11 @@ cabal test
 times. zenacy-html builds a tree by the same standard; tagsoup makes only tokens, by fewer of the
 rules.
 
-| input | tree | zenacy-html | tokens | tagsoup |
-|---|---|---|---|---|
-| table rows with attributes, 448 KB | 9.8 ms | 45 ms | 3.3 ms | 32 ms |
-| prose, 384 KB | 2.6 ms | 53 ms | 0.9 ms | 22 ms |
-| the page of the standard linked above, 883 KB | 11 ms | 98 ms | 3.2 ms | 61 ms |
+| input | compact tree | tree | zenacy-html | tokens | tagsoup |
+|---|---|---|---|---|---|
+| table rows with attributes, 448 KB | 5.6 ms | 6.0 ms | 45 ms | 2.4 ms | 30 ms |
+| prose, 384 KB | 1.6 ms | 1.8 ms | 53 ms | 0.8 ms | 22 ms |
+| the page of the standard linked above, 883 KB | 6.1 ms | 6.8 ms | 97 ms | 2.6 ms | 62 ms |
 
 ## License
 

@@ -6,6 +6,8 @@
   that use the named entities of HTML, such as `&nbsp;`, and `htmlEntities`
   is the table of them. `renderHtml` writes a document as HTML to serve as
   `text/html`, where browsers misread `<script/>` and `<div/>`.
+* `Text.XML.Fast.Internal.Compact` and `Text.XML.Fast.Internal.Prim` are
+  exposed for the package `fast-html`. They can change in any release.
 
 ## 0.3.0.0
 

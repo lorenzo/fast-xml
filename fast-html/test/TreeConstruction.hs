@@ -13,6 +13,7 @@ import Test.Tasty
 import Test.Tasty.HUnit
 
 import Text.HTML.Fast
+import Text.HTML.Fast.Compact qualified as C
 
 -- | The sections of a test, by the name after the @#@.
 type Case = [(B.ByteString, B.ByteString)]
@@ -57,12 +58,21 @@ check c = mapM_ run scripting
         _ -> [False, True]
     input = section "data" c
     run s = assertEqual (show s ++ ", " ++ show input) (trim (section "document" c)) (trim (actual (ParseOptions s)))
-    actual opts = case lookup "document-fragment" c of
-        Nothing -> dumpDocument (parseWith opts input)
-        Just ctx -> case BC.words ctx of
-            ["svg", n] -> dump (Parent Svg n []) 0 (parseFragmentWith opts (InSvg n) input)
-            ["math", n] -> dump (Parent MathML n []) 0 (parseFragmentWith opts (InMathML n) input)
-            _ -> dump top 0 (parseFragmentWith opts (InHtml (BC.strip ctx)) input)
+        >> assertEqual "the compact tree" (ordinary (ParseOptions s)) (fromCompact (ParseOptions s))
+    ordinary opts = maybe (Left (parseWith opts input)) (\x -> Right (parseFragmentWith opts x input)) fragment
+    fromCompact opts = maybe (Left (C.toDocument (C.parseWith opts input))) (\x -> Right (map C.toNode (C.parseFragmentWith opts x input))) fragment
+    fragment =
+        lookup "document-fragment" c >>= \ctx -> Just case BC.words ctx of
+            ["svg", n] -> InSvg n
+            ["math", n] -> InMathML n
+            _ -> InHtml (BC.strip ctx)
+    actual opts = case ordinary opts of
+        Left d -> dumpDocument d
+        Right ns -> dump (maybe top around fragment) 0 ns
+    around = \case
+        InHtml _ -> top
+        InSvg n -> Parent Svg n []
+        InMathML n -> Parent MathML n []
     trim = BC.dropWhileEnd (== '\n')
 
 -- | The vocabulary that an element belongs to, which follows from where it is.

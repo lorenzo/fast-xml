@@ -29,19 +29,16 @@ module Text.HTML.Fast.Tokenizer (
     preprocess,
 ) where
 
-import Control.Applicative ((<|>))
 import Control.DeepSeq (NFData)
 import Data.ByteString qualified as B
-import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Unsafe qualified as BU
-import Data.Char (isDigit)
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as S
 import Data.Text.Encoding qualified as TE
+import FlatParse.Stateful (ParserT, Result (..), runParser)
 import GHC.Generics (Generic)
 
-import Text.HTML.Fast.Internal.CharRef
-import Text.HTML.Fast.Internal.Chars
+import Text.HTML.Fast.Internal.Lexer
 import Text.XML.Fast.Types (Attribute (..))
 
 data Token
@@ -63,15 +60,6 @@ data Token
     | Doctype !DoctypeToken
     deriving (Eq, Show, Generic, NFData)
 
-data DoctypeToken = DoctypeToken
-    { doctypeName :: !(Maybe B.ByteString)
-    , doctypePublic :: !(Maybe B.ByteString)
-    , doctypeSystem :: !(Maybe B.ByteString)
-    , doctypeForceQuirks :: !Bool
-    -- ^ The doctype is malformed, and puts a browser in quirks mode.
-    }
-    deriving (Eq, Show, Generic, NFData)
-
 {- | The tokens of a page, produced lazily. The input can be any bytes: see
 'preprocess'.
 
@@ -86,37 +74,30 @@ read as if scripting is off.
 tokenize :: B.ByteString -> [Token]
 tokenize = go Markup . preprocess
   where
-    go mode s = case nextToken mode s of
-        Nothing -> []
-        Just (t, rest) -> t : go (next mode t) rest
+    go mode s = case runParser (some' 8 mode []) () 0 s of
+        OK (Chunk ts (Just mode')) _ rest -> prepend ts (go mode' rest)
+        OK (Chunk ts Nothing) _ _ -> reverse ts
+        _ -> []
+    -- a few tokens at a time, as it takes time to start the parser
+    some' :: Int -> Mode -> [Token] -> ParserT st r e Chunk
+    some' 0 mode ts = pure (Chunk ts (Just mode))
+    some' n mode ts =
+        tokenWith mode (pure (Chunk ts Nothing)) \t ->
+            let !mode' = next mode t in some' (n - 1) mode' (t : ts)
+    -- lazy in the second list, unlike foldl', so that the tokens stream
+    prepend [] later = later
+    prepend (t : ts) later = prepend ts (t : later)
     next mode = \case
         StartTag n _ _ -> modeAfter n
         EndTag _ -> Markup
         _ -> mode
 
+-- | Tokens, the last one first, and how to go on if this is not all.
+data Chunk = Chunk ![Token] !(Maybe Mode)
+
 {- $steps
 For a parser that builds a tree, and so knows how to read what comes next.
 -}
-
-{- | How to read the input: a state of the tokenizer in the HTML standard.
-
-The modes for elements with only text have the name of the element whose end
-tag ends the text. 'Nothing' is for a fragment of HTML in such an element:
-there, no end tag does.
--}
-data Mode
-    = Markup
-    | -- | 'Markup' in @svg@ or @math@, where there are CDATA sections.
-      ForeignMarkup
-    | -- | Text and character references.
-      EscapableText !(Maybe B.ByteString)
-    | -- | Only text.
-      RawText !(Maybe B.ByteString)
-    | -- | The text of a script.
-      ScriptText !(Maybe B.ByteString)
-    | -- | Only text, up to the end of the input.
-      PlainText
-    deriving (Eq, Show)
 
 {- | How to read the input after the start tag of this HTML element, if it
 became part of the tree.
@@ -161,176 +142,31 @@ After the end tag of an 'EscapableText', 'RawText' or 'ScriptText', go on
 with 'Markup'.
 -}
 nextToken :: Mode -> B.ByteString -> Maybe (Token, B.ByteString)
-nextToken mode s = case mode of
-    Markup -> markup False s
-    ForeignMarkup -> markup True s
-    EscapableText n -> textUntil (decodeRefs InText) (maybe B.length endTagOf n)
-    RawText n -> textUntil id (maybe B.length endTagOf n)
-    ScriptText n -> textUntil id (maybe B.length scriptEnd n)
-    PlainText -> textUntil id B.length
-  where
-    textUntil decode end
-        | B.null s = Nothing
-        | i == 0 = tag EndOfElement (B.drop 2 s)
-        | otherwise = Just (Text (decode (replaceNul (BU.unsafeTake i s))), BU.unsafeDrop i s)
-      where
-        i = end s
+nextToken mode s = case runParser (token mode) () 0 s of
+    OK (Just !t) _ rest -> Just (t, rest)
+    _ -> Nothing
 
---------------------------------------------------------------------------------
--- Markup
+token :: Mode -> ParserT st r e (Maybe Token)
+token mode = tokenWith mode (pure Nothing) (pure . Just)
 
--- | What a @<@ turns out to be.
-data Opening
-    = -- | Text like any other.
-      NoMarkup
-    | -- | Text, and the input after it, in place of what was there.
-      Replaced B.ByteString B.ByteString
-    | -- | A token, unless the input ends in it, and the input after it.
-      Opens (Maybe (Token, B.ByteString))
-
--- | In content, with or without CDATA sections.
-markup :: Bool -> B.ByteString -> Maybe (Token, B.ByteString)
-markup cdata = go []
-  where
-    -- with the text before the input, in non-empty pieces, in reverse
-    go pieces s = find 0
-      where
-        find from = case B.elemIndex 0x3C (BU.unsafeDrop from s) of
-            Nothing -> text s B.empty
-            Just k ->
-                let i = from + k
-                 in case opening cdata (BU.unsafeDrop (i + 1) s) of
-                        NoMarkup -> find (i + 1)
-                        Replaced t rest -> go (filter (not . B.null) [t, upTo i] ++ pieces) rest
-                        Opens token
-                            | i == 0 && null pieces -> token
-                            | otherwise -> text (BU.unsafeTake i s) (BU.unsafeDrop i s)
-        upTo i = decodeRefs InText (BU.unsafeTake i s)
-        text t rest = case B.concat (reverse (decodeRefs InText t : pieces)) of
-            x
-                | B.null x -> Nothing
-                | otherwise -> Just (Text x, rest)
-
--- | After a @<@.
-opening :: Bool -> B.ByteString -> Opening
-opening cdata s = case BC.uncons s of
-    Just (c, rest)
-        | isLetter c -> Opens (tag StartOfElement s)
-        | c == '/' -> case BC.uncons rest of
-            Just (d, rest')
-                | isLetter d -> Opens (tag EndOfElement rest)
-                | d == '>' -> Replaced B.empty rest'
-                | otherwise -> Opens (Just (bogusComment rest))
-            Nothing -> NoMarkup
-        | c == '!' -> declaration rest
-        | c == '?' -> Opens (instruction s)
-    _ -> NoMarkup
-  where
-    declaration t
-        | Just body <- B.stripPrefix "--" t = Opens (Just (comment body))
-        | Just body <- stripPrefixCI "doctype" t = Opens (Just (doctype body))
-        | cdata, Just body <- B.stripPrefix "[CDATA[" t =
-            let (x, end) = B.breakSubstring "]]>" body in Replaced x (B.drop 3 end)
-        | otherwise = Opens (Just (bogusComment t))
-
--- | What is no proper comment, but ends up as one: everything up to a @>@.
-bogusComment :: B.ByteString -> (Token, B.ByteString)
-bogusComment s = (Comment (replaceNul t), B.drop 1 rest)
-  where
-    (t, rest) = B.break (== 0x3E) s
-
-{- | At the @?@ of a processing instruction. 'Nothing' if the input ends in it.
-Without a proper target it is a comment.
--}
-instruction :: B.ByteString -> Maybe (Token, B.ByteString)
-instruction s
-    | not startsTarget || not (B.null rest || endsTarget) || reserved = Just (bogusComment s)
-    | otherwise = do
-        i <- B.elemIndex 0x3E rest
-        let x = skipSpaces (BU.unsafeTake i rest)
-        pure (Instruction target (fromMaybe x (B.stripSuffix "?" x)), BU.unsafeDrop (i + 1) rest)
-  where
-    (target, rest) = BC.span isTargetChar (B.drop 1 s)
-    isTargetChar c = isLetter c || isDigit c || c == '-' || c == '_'
-    startsTarget = B.null rest && B.null target || BC.any (\c -> isLetter c || c == '_') (B.take 1 target)
-    endsTarget = B.any (\w -> isSpace w || w == 0x3F || w == 0x3E) (B.take 1 rest)
-    reserved = endsTarget && lowerCase target `elem` ["xml", "xml-stylesheet"]
-
--- | After a @\<!--@. The comment ends at @-->@ or @--!>@, or with the input.
-comment :: B.ByteString -> (Token, B.ByteString)
-comment s
-    | Just rest <- B.stripPrefix ">" s = (Comment B.empty, rest)
-    | Just rest <- B.stripPrefix "->" s = (Comment B.empty, rest)
-    | otherwise = go 0
-  where
-    go from = case B.elemIndex 0x3E (BU.unsafeDrop from s) of
-        Nothing -> (body (withoutEnd s), B.empty)
-        Just k
-            | B.length x < i -> (body x, BU.unsafeDrop (i + 1) s)
-            | otherwise -> go (i + 1)
-          where
-            i = from + k
-            x = withoutDashes (BU.unsafeTake i s)
-    body = Comment . replaceNul
-    withoutDashes t = fromMaybe t (B.stripSuffix "--" t <|> B.stripSuffix "--!" t)
-    -- where the input ends, one dash can be the start of the end too
-    withoutEnd t
-        | B.length x < B.length t = x
-        | otherwise = fromMaybe t (B.stripSuffix "-" t)
-      where
-        x = withoutDashes t
-
---------------------------------------------------------------------------------
--- Tags
-
-data TagKind = StartOfElement | EndOfElement
-
--- | At the name of a tag. 'Nothing' if the input ends in the tag.
-tag :: TagKind -> B.ByteString -> Maybe (Token, B.ByteString)
-tag kind s = do
-    let (n, afterName) = B.break (\w -> isSpace w || w == 0x2F || w == 0x3E) s
-    (attrs, selfClosing, rest) <- attributes [] afterName
-    let !n' = fixName n
-    pure case kind of
-        StartOfElement -> (StartTag n' (withoutRepeats (reverse attrs)) selfClosing, rest)
-        EndOfElement -> (EndTag n', rest)
-
-{- | The attributes of a tag, in reverse, whether it ends in @/>@, and the
-input after it.
--}
-attributes :: [Attribute] -> B.ByteString -> Maybe ([Attribute], Bool, B.ByteString)
-attributes acc s0 = do
-    let s = skipSpaces s0
-    (c, rest) <- BC.uncons s
-    case c of
-        '>' -> Just (acc, False, rest)
-        '/'
-            | Just rest' <- B.stripPrefix ">" rest -> Just (acc, True, rest')
-            | otherwise -> attributes acc rest
-        _ -> do
-            -- a '=' where a name should start is the start of the name
-            let len = fromMaybe (B.length rest) (B.findIndex endsName rest) + 1
-                n = fixName (BU.unsafeTake len s)
-                afterName = skipSpaces (BU.unsafeDrop len s)
-            (v, rest') <- maybe (Just (B.empty, afterName)) value (B.stripPrefix "=" afterName)
-            attributes (Attribute n v : acc) rest'
-  where
-    endsName w = isSpace w || w == 0x2F || w == 0x3D || w == 0x3E
-
--- | The value of an attribute, after the @=@, and the input after it.
-value :: B.ByteString -> Maybe (B.ByteString, B.ByteString)
-value s0 = do
-    let s = skipSpaces s0
-    (q, rest) <- B.uncons s
-    if q == 0x22 || q == 0x27
-        then do
-            i <- B.elemIndex q rest
-            pure (decoded (BU.unsafeTake i rest), BU.unsafeDrop (i + 1) rest)
-        else do
-            let (v, rest') = B.break (\w -> isSpace w || w == 0x3E) s
-            pure (decoded v, rest')
-  where
-    decoded = decodeRefs InAttribute . replaceNul
+-- | How to go on at the end of the input, and with a token.
+tokenWith :: Mode -> ParserT st r e a -> (Token -> ParserT st r e a) -> ParserT st r e a
+tokenWith mode end next =
+    lexeme mode >>= \case
+        StartOf n ->
+            attributesWith (\as a v -> let !x = Attribute (rawName a) (rawValue v) in pure (x : as)) [] >>= \case
+                Attributes as closing -> next $! StartTag (rawName n) (withoutRepeats (reverse as)) closing
+                Unfinished -> end
+        EndOf n ->
+            attributesWith (\_ _ _ -> pure ()) () >>= \case
+                Attributes _ _ -> next $! EndTag (rawName n)
+                Unfinished -> end
+        Characters t -> next (Text t)
+        CommentOf t -> next (Comment t)
+        InstructionOf t x -> next (Instruction t x)
+        DoctypeOf d -> next (Doctype d)
+        InputEnd -> end
+{-# INLINE tokenWith #-}
 
 -- | Only the first of the attributes with the same name.
 withoutRepeats :: [Attribute] -> [Attribute]
@@ -348,108 +184,3 @@ withoutRepeats = \case
     throughSet seen (a : as)
         | attrName a `S.member` seen = throughSet seen as
         | otherwise = a : throughSet (S.insert (attrName a) seen) as
-
---------------------------------------------------------------------------------
--- The end of elements that contain only text
-
-{- | Where the end tag of this element is, or the end of the input. An end tag
-of any other name is text.
--}
-endTagOf :: B.ByteString -> B.ByteString -> Int
-endTagOf n s = go 0
-  where
-    go from = case B.elemIndex 0x3C (BU.unsafeDrop from s) of
-        Nothing -> B.length s
-        Just k
-            | isEndTag n (BU.unsafeDrop (i + 1) s) -> i
-            | otherwise -> go (i + 1)
-          where
-            i = from + k
-
--- | After a @<@: whether this is the end tag of an element.
-isEndTag :: B.ByteString -> B.ByteString -> Bool
-isEndTag n s = maybe False (startsWithName n) (B.stripPrefix "/" s)
-
--- | Whether the input starts with this name, in any case, and it ends there.
-startsWithName :: B.ByteString -> B.ByteString -> Bool
-startsWithName n s = case B.uncons =<< stripPrefixCI n s of
-    Just (w, _) -> isSpace w || w == 0x2F || w == 0x3E
-    Nothing -> False
-
-{- | Where the end tag of this script element is, or the end of the input. In what looks
-like a comment, a script start tag makes the next end tag part of the text:
-
-> <script> <!-- document.write("<script></script>") --> </script>
--}
-scriptEnd :: B.ByteString -> B.ByteString -> Int
-scriptEnd n s = plain 0
-  where
-    len = B.length s
-    at i = BU.unsafeIndex s i
-    after i = BU.unsafeDrop i s
-
-    plain from = case B.elemIndex 0x3C (after from) of
-        Nothing -> len
-        Just k
-            | isEndTag n (after (i + 1)) -> i
-            -- the dashes can also be those of the end: <!-->
-            | "!--" `B.isPrefixOf` after (i + 1) -> commented False (i + 2)
-            | otherwise -> plain (i + 1)
-          where
-            i = from + k
-
-    -- in a comment, and in a script element in it or not
-    commented inner i
-        | i >= len = len
-        | at i == 0x2D, "->" `B.isPrefixOf` after (i + 1) = plain (i + 3)
-        | at i /= 0x3C = commented inner (i + 1)
-        | inner = commented (not (isEndTag "script" (after (i + 1)))) (i + 1)
-        | isEndTag n (after (i + 1)) = i
-        | otherwise = commented (startsWithName "script" (after (i + 1))) (i + 1)
-
---------------------------------------------------------------------------------
--- Doctypes
-
--- | After @\<!DOCTYPE@.
-doctype :: B.ByteString -> (Token, B.ByteString)
-doctype s0
-    | B.null n = end (DoctypeToken Nothing Nothing Nothing True) afterName
-    | Just s <- stripPrefixCI "public" afterName = case quoted (skipSpaces s) of
-        NoQuote rest -> end named{doctypeForceQuirks = True} rest
-        Unclosed x rest -> end named{doctypePublic = Just x, doctypeForceQuirks = True} rest
-        Quoted x rest -> system False named{doctypePublic = Just x} (skipSpaces rest)
-    | Just s <- stripPrefixCI "system" afterName = system True named (skipSpaces s)
-    | otherwise = end named{doctypeForceQuirks = not (atEnd afterName)} afterName
-  where
-    (n, rest0) = B.break (\w -> isSpace w || w == 0x3E) (skipSpaces s0)
-    afterName = skipSpaces rest0
-    named = DoctypeToken (Just (fixName n)) Nothing Nothing False
-
-    -- the system identifier, which is required or not
-    system required d s = case quoted s of
-        NoQuote rest -> end d{doctypeForceQuirks = required || not (atEnd rest)} rest
-        Unclosed x rest -> end d{doctypeSystem = Just x, doctypeForceQuirks = True} rest
-        -- what follows it is ignored
-        Quoted x rest -> end d{doctypeSystem = Just x} rest
-
-    atEnd = B.isPrefixOf ">"
-    -- skip to the end; if that is the end of the input, it is malformed
-    end d s =
-        let rest = B.dropWhile (/= 0x3E) s
-         in (Doctype d{doctypeForceQuirks = doctypeForceQuirks d || B.null (skipSpaces s)}, B.drop 1 rest)
-
-data Quoted
-    = NoQuote B.ByteString
-    | -- | ended by a @>@, which is still there, or by the end of the input
-      Unclosed B.ByteString B.ByteString
-    | Quoted B.ByteString B.ByteString
-
-quoted :: B.ByteString -> Quoted
-quoted s = case B.uncons s of
-    Just (q, rest)
-        | q == 0x22 || q == 0x27 ->
-            let (x, end) = B.break (\w -> w == q || w == 0x3E) rest
-             in if B.singleton q `B.isPrefixOf` end
-                    then Quoted (replaceNul x) (B.drop 1 end)
-                    else Unclosed (replaceNul x) end
-    _ -> NoQuote s

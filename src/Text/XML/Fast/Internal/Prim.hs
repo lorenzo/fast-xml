@@ -22,6 +22,8 @@ module Text.XML.Fast.Internal.Prim (
     isNameCharCode,
     isXmlChar,
     skipSpaces,
+    loadWord,
+    firstFlagged,
 ) where
 
 import Data.Bits ((.&.))

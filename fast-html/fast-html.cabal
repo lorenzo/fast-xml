@@ -9,8 +9,8 @@ description:
   tests of html5lib and the tree construction tests of the web platform
   tests, except those that run scripts.
 
-  The tree is that of @fast-xml@, with its functions for queries. The
-  tokenizer can be used without the tree. For XHTML that is well-formed XML,
+  The tree is that of @fast-xml@, ordinary or compact, with its functions for
+  queries. The tokenizer can be used without the tree. For XHTML that is well-formed XML,
   see "Text.XML.Fast.XHTML" in @fast-xml@.
 license:            BSD-3-Clause
 license-file:       LICENSE
@@ -43,13 +43,18 @@ library
   hs-source-dirs:   src
   exposed-modules:
     Text.HTML.Fast
+    Text.HTML.Fast.Compact
     Text.HTML.Fast.Tokenizer
   other-modules:
     Text.HTML.Fast.Internal.CharRef
     Text.HTML.Fast.Internal.Chars
     Text.HTML.Fast.Internal.Foreign
     Text.HTML.Fast.Internal.Formatting
+    Text.HTML.Fast.Internal.Lexer
+    Text.HTML.Fast.Internal.Options
     Text.HTML.Fast.Internal.Quirks
+    Text.HTML.Fast.Internal.Scan
+    Text.HTML.Fast.Internal.Stack
     Text.HTML.Fast.Internal.Tag
     Text.HTML.Fast.Internal.Tree
     Text.HTML.Fast.Internal.TreeBuilder
@@ -58,9 +63,11 @@ library
     , bytestring   >= 0.11.2 && < 0.13
     , containers   >= 0.6 && < 0.9
     , deepseq      >= 1.4 && < 1.7
-    -- Text.XML.Fast.XHTML is not in 0.3.0.0: raise this to the release that
-    -- has it before this package goes to Hackage
+    -- Text.XML.Fast.XHTML and .Internal.Compact are not in 0.3.0.0: raise this
+    -- to the release that has them before this package goes to Hackage
     , fast-xml     >= 0.3 && < 0.4
+    , flatparse    >= 0.5.1 && < 0.6
+    , primitive    >= 0.8 && < 0.10
     , text         >= 2.0 && < 2.2
     , transformers >= 0.5 && < 0.7
 

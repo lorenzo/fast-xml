@@ -6,13 +6,17 @@ import Control.Exception (evaluate)
 import Control.Monad (void)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
+import Data.Map.Strict qualified as M
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import GHC.Conc (getAllocationCounter)
 import Test.Tasty
 import Test.Tasty.HUnit
 import Test.Tasty.QuickCheck
 
 import Text.HTML.Fast.Tokenizer
+import Text.XML.Fast.Types (entityTextUtf8)
+import Text.XML.Fast.XHTML (htmlEntities)
 
 -- | Pieces of markup, stuck together at random.
 newtype Soup = Soup B.ByteString
@@ -95,6 +99,8 @@ propertyTests =
             let as = [BC.pack ('a' : show (i `mod` 50)) | i <- [0 .. 99 :: Int]]
                 tag = "<p " <> B.intercalate " " [a <> "=" <> BC.pack (show i) | (i, a) <- zip [0 :: Int ..] as] <> ">"
             tokenize tag @?= [StartTag "p" [Attribute a (BC.pack (show i)) | (i, a) <- zip [0 :: Int ..] (take 50 as)] False]
+        , testCase "no reference stands for more than twice its length" $
+            [n | (n, x) <- M.toList htmlEntities, B.length (entityTextUtf8 x) > 2 * (B.length n + 1)] @?= []
         , testCase "elements with only text" $ do
             tokenize "<title>a&amp;<b></title><style>&amp;<b></style>"
                 @?= [StartTag "title" [] False, Text "a&<b>", EndTag "title", StartTag "style" [] False, Text "&amp;<b>", EndTag "style"]
@@ -108,6 +114,12 @@ propertyTests =
             [ testCase (show x) (void (evaluate (force (tokenize (oneMegabyteOf x)))))
             | x <- ["<", "&", "&lt", "</", "</>", "a</>", "<!", "<a", "<!--", "--!", "<a b", " a=b", "<a b='", "]]>", "<script><!--<script>", "<title></titl", "&a", "&#1", "<?a", "\r", "\0", "<style>\0"]
             ]
+        , testCase "the first tokens of a long input come without the others" $ do
+            s <- evaluate (oneMegabyteOf "<br>")
+            before <- getAllocationCounter
+            void (evaluate (force (take 10 (tokenize s))))
+            after <- getAllocationCounter
+            assertBool (show (before - after) ++ " bytes allocated") (before - after < 100_000)
         , testCase "a long name that nearly matches is no trouble" $
             void (evaluate (force (nextToken (RawText (Just (B.replicate 100_000 0x61))) (B.concat (replicate 100_000 "</b")))))
         ]

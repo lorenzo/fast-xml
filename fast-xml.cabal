@@ -95,9 +95,11 @@ library
     Text.XML.Fast.File
     Text.XML.Fast.Stream
     Text.XML.Fast.XHTML
+    -- for fast-html, without any promise of stability
+    Text.XML.Fast.Internal.Compact
+    Text.XML.Fast.Internal.Prim
   other-modules:
     Text.XML.Fast.Internal.Tables
-    Text.XML.Fast.Internal.Prim
     Text.XML.Fast.Internal.Monad
     Text.XML.Fast.Internal.Lexer
     Text.XML.Fast.Internal.DTD

@@ -6,7 +6,6 @@ module Text.HTML.Fast.Internal.Chars (
     fixName,
     lowerCase,
     replaceNul,
-    stripPrefixCI,
 ) where
 
 import Data.ByteString qualified as B
@@ -15,7 +14,6 @@ import Data.ByteString.Builder.Prim ((>$<), (>*<))
 import Data.ByteString.Builder.Prim qualified as BP
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
-import Data.ByteString.Unsafe qualified as BU
 import Data.Char (isAsciiLower, isAsciiUpper, toLower)
 import Data.Word (Word8)
 
@@ -54,11 +52,3 @@ replaceNul t
   where
     fixed = BP.condB (== 0) (BP.liftFixedToBounded replacement) (BP.liftFixedToBounded BP.word8)
     replacement = const (0xEF, (0xBF, 0xBD)) >$< BP.word8 >*< BP.word8 >*< BP.word8
-
--- | Without this prefix, given in lower case, in any case.
-stripPrefixCI :: B.ByteString -> B.ByteString -> Maybe B.ByteString
-stripPrefixCI p s
-    | B.length s >= B.length p && all same [0 .. B.length p - 1] = Just (BU.unsafeDrop (B.length p) s)
-    | otherwise = Nothing
-  where
-    same i = lower (BC.index s i) == BC.index p i

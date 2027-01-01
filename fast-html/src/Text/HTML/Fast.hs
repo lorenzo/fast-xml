@@ -47,25 +47,12 @@ module Text.HTML.Fast (
 
 import Data.ByteString (ByteString)
 
-import Text.HTML.Fast.Internal.Chars (lowerCase)
-import Text.HTML.Fast.Internal.Foreign (Namespace (..))
+import Text.HTML.Fast.Internal.Options
+import Text.HTML.Fast.Internal.Tree (freeze)
 import Text.HTML.Fast.Internal.TreeBuilder
 import Text.HTML.Fast.Tokenizer (preprocess)
 import Text.XML.Fast.Query
 import Text.XML.Fast.Types hiding (ParseOptions (..), defaultParseOptions)
-
-newtype ParseOptions = ParseOptions
-    { optScripting :: Bool
-    {- ^ Whether to read the page as a browser that runs scripts does. The
-    content of a @noscript@ is then one piece of text. Scripts are never
-    run.
-    -}
-    }
-    deriving (Eq, Show)
-
--- | Scripting is off, so that what is in a @noscript@ is part of the tree.
-defaultParseOptions :: ParseOptions
-defaultParseOptions = ParseOptions{optScripting = False}
 
 {- | Parse a page. It should be in UTF-8: what is not valid becomes U+FFFD, and
 @\<meta charset>@ is not looked at.
@@ -74,7 +61,9 @@ parse :: ByteString -> Document
 parse = parseWith defaultParseOptions
 
 parseWith :: ParseOptions -> ByteString -> Document
-parseWith opts = buildDocument (optScripting opts) . preprocess
+parseWith opts = buildDocument asDocument (optScripting opts) . preprocess
+  where
+    asDocument = Built \t root before after -> (\e -> Document before e after) <$> freeze t root
 
 {- | Parse HTML that is not a whole page, like @innerHTML@ of this element does.
 
@@ -91,23 +80,12 @@ parseFragment :: Context -> ByteString -> [Node]
 parseFragment = parseFragmentWith defaultParseOptions
 
 parseFragmentWith :: ParseOptions -> Context -> ByteString -> [Node]
-parseFragmentWith opts ctx = build . preprocess
+parseFragmentWith opts ctx = elementChildren . buildFragment asElement (optScripting opts) ctx . preprocess
   where
-    build = case ctx of
-        InHtml n -> buildFragment (optScripting opts) HTML (lowerCase n)
-        InSvg n -> buildFragment (optScripting opts) SVG n
-        InMathML n -> buildFragment (optScripting opts) MathML n
-
--- | The name of the element that a fragment is for.
-data Context
-    = InHtml ByteString
-    | -- | An element of SVG, such as @InSvg "svg"@, with its name as SVG writes it.
-      InSvg ByteString
-    | -- | An element of MathML. An @annotation-xml@ is taken to have no @encoding@.
-      InMathML ByteString
-    deriving (Eq, Show)
+    asElement = Built \t root _ _ -> freeze t root
 
 {- $tree
+#tree#
 How a page becomes one of these:
 
 * There is always an @html@ element with a @head@, and a @body@ or @frameset@,

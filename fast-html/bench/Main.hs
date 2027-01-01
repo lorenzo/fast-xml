@@ -12,7 +12,8 @@ import Test.Tasty.Bench
 import Text.HTML.TagSoup qualified as TS
 import Zenacy.HTML qualified as Z
 
-import Text.HTML.Fast (parse)
+import Text.HTML.Fast (docRoot, parse, textContent)
+import Text.HTML.Fast.Compact qualified as C
 import Text.HTML.Fast.Tokenizer (tokenize)
 
 main :: IO ()
@@ -26,6 +27,9 @@ page name s =
     bgroup
         (name ++ ", " ++ show (B.length s `div` 1000) ++ " KB")
         [ bench "fast-html, tree" (nf parse s)
+        , bench "fast-html, compact tree" (whnf C.parse s)
+        , bench "fast-html, tree, read" (whnf (B.length . textContent . docRoot . parse) s)
+        , bench "fast-html, compact tree, read" (whnf (B.length . C.textContent . C.root . C.parse) s)
         , bench "fast-html, tokens" (nf tokenize s)
         , bench "zenacy-html, tree" (whnf (size . Z.htmlParseEasy . TE.decodeUtf8Lenient) s)
         , bench "tagsoup, fast options" (whnf (total . TS.parseTagsOptions TS.parseOptionsFast) s)

@@ -8,16 +8,19 @@ module Text.HTML.Fast.Internal.CharRef (
 
 import Data.Bits ((.|.))
 import Data.ByteString qualified as B
-import Data.ByteString.Builder qualified as BB
-import Data.ByteString.Builder.Extra qualified as BB
 import Data.ByteString.Char8 qualified as BC
-import Data.ByteString.Lazy qualified as BL
+import Data.ByteString.Internal qualified as BI
+import Data.ByteString.Unsafe qualified as BU
 import Data.Char (chr, isAlphaNum, isAscii, isDigit, isHexDigit)
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Word (Word8)
+import Foreign.Marshal.Utils (copyBytes)
+import Foreign.Ptr (Ptr, castPtr, plusPtr)
+import System.IO.Unsafe (unsafeDupablePerformIO)
 
 import Text.XML.Fast.Types (entityTextUtf8)
 import Text.XML.Fast.XHTML (htmlEntities)
@@ -27,27 +30,42 @@ data Place = InText | InAttribute
     deriving (Eq)
 
 {- | Replace the character references. Text without any is returned as it is,
-without a copy.
+without a copy. What a reference stands for is at most twice as long as the
+reference (the tests check that for all names).
 -}
 decodeRefs :: Place -> B.ByteString -> B.ByteString
-decodeRefs place t0
-    | B.elem 0x26 t0 = BL.toStrict (BB.toLazyByteStringWith oneBuffer BL.empty (go 0 t0))
-    | otherwise = t0
+decodeRefs place t0 = case next 0 t0 of
+    Nothing -> t0
+    Just (i, x, after) ->
+        unsafeDupablePerformIO $ BI.createAndTrim (2 * B.length t0) \out ->
+            replace out 0 t0 i x after
   where
-    -- text hardly ever gets longer, so this nearly always makes one chunk
-    oneBuffer = BB.safeStrategy (B.length t0) BB.smallChunkSize
-    -- the text up to @from@ has no reference
-    go from t = case B.elemIndex 0x26 (B.drop from t) of
-        Nothing -> BB.byteString t
+    -- the next reference: where it starts, what it stands for and what follows
+    next from t = case B.elemIndex 0x26 (BU.unsafeDrop from t) of
+        Nothing -> Nothing
         Just k ->
             let i = from + k
-             in case reference place (B.drop (i + 1) t) of
-                    Just (x, after) -> BB.byteString (B.take i t) <> BB.byteString x <> go 0 after
-                    Nothing -> go (i + 1) t
+             in case reference place (BU.unsafeDrop (i + 1) t) of
+                    Just (x, after) -> Just (i, x, after)
+                    Nothing -> next (i + 1) t
+    replace :: Ptr Word8 -> Int -> B.ByteString -> Int -> B.ByteString -> B.ByteString -> IO Int
+    replace out !at t i x after = do
+        at' <- write out at (BU.unsafeTake i t)
+        at'' <- write out at' x
+        case next 0 after of
+            Nothing -> write out at'' after
+            Just (i', x', after') -> replace out at'' after i' x' after'
+    write out at s = BU.unsafeUseAsCStringLen s \(p, n) -> copyBytes (out `plusPtr` at) (castPtr p) n >> pure (at + n)
 
 -- | A reference, after its @&@: what it stands for, and what follows it.
 reference :: Place -> B.ByteString -> Maybe (B.ByteString, B.ByteString)
 reference place t = case BC.uncons t of
+    -- these are most of them
+    Just ('a', s) | Just after <- B.stripPrefix "mp;" s -> Just ("&", after)
+    Just ('l', s) | Just after <- B.stripPrefix "t;" s -> Just ("<", after)
+    Just ('g', s) | Just after <- B.stripPrefix "t;" s -> Just (">", after)
+    Just ('q', s) | Just after <- B.stripPrefix "uot;" s -> Just ("\"", after)
+    Just ('n', s) | Just after <- B.stripPrefix "bsp;" s -> Just ("\xC2\xA0", after)
     Just ('#', num)
         | Just (x, hex) <- BC.uncons num, x == 'x' || x == 'X' -> numeric 16 isHexDigit hex
         | otherwise -> numeric 10 isDigit num
