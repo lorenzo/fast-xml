@@ -4,3 +4,4 @@ dist-newstyle/
 /test/xmlts/
 dist-check/
 /fast-html/test/html5lib-tests/
+/fast-html/test/wpt/

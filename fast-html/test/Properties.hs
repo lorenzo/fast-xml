@@ -1,5 +1,5 @@
 -- | What holds for any input, and cases that html5lib does not have.
-module Properties (propertyTests) where
+module Properties (propertyTests, Soup (..), Escaped (..), oneMegabyteOf) where
 
 import Control.DeepSeq (force)
 import Control.Exception (evaluate)
@@ -105,9 +105,12 @@ propertyTests =
             tokenize "<?xml version='1.0'?><?a.b?>x<?a " @?= [Comment "?xml version='1.0'?", Comment "?a.b?", Text "x"]
         , testGroup
             "a megabyte of one thing is no trouble"
-            [ testCase (show x) (void (evaluate (force (tokenize (B.concat (replicate (1_000_000 `div` B.length x) x))))))
+            [ testCase (show x) (void (evaluate (force (tokenize (oneMegabyteOf x)))))
             | x <- ["<", "&", "&lt", "</", "</>", "a</>", "<!", "<a", "<!--", "--!", "<a b", " a=b", "<a b='", "]]>", "<script><!--<script>", "<title></titl", "&a", "&#1", "<?a", "\r", "\0", "<style>\0"]
             ]
         , testCase "a long name that nearly matches is no trouble" $
             void (evaluate (force (nextToken (RawText (Just (B.replicate 100_000 0x61))) (B.concat (replicate 100_000 "</b")))))
         ]
+
+oneMegabyteOf :: B.ByteString -> B.ByteString
+oneMegabyteOf x = B.concat (replicate (1_000_000 `div` B.length x) x)

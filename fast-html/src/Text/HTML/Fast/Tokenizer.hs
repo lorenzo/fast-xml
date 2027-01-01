@@ -32,20 +32,16 @@ module Text.HTML.Fast.Tokenizer (
 import Control.Applicative ((<|>))
 import Control.DeepSeq (NFData)
 import Data.ByteString qualified as B
-import Data.ByteString.Builder qualified as BB
-import Data.ByteString.Builder.Prim ((>$<), (>*<))
-import Data.ByteString.Builder.Prim qualified as BP
 import Data.ByteString.Char8 qualified as BC
-import Data.ByteString.Lazy qualified as BL
 import Data.ByteString.Unsafe qualified as BU
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit, toLower)
+import Data.Char (isDigit)
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as S
 import Data.Text.Encoding qualified as TE
-import Data.Word (Word8)
 import GHC.Generics (Generic)
 
 import Text.HTML.Fast.Internal.CharRef
+import Text.HTML.Fast.Internal.Chars
 import Text.XML.Fast.Types (Attribute (..))
 
 data Token
@@ -258,7 +254,7 @@ instruction s
     isTargetChar c = isLetter c || isDigit c || c == '-' || c == '_'
     startsTarget = B.null rest && B.null target || BC.any (\c -> isLetter c || c == '_') (B.take 1 target)
     endsTarget = B.any (\w -> isSpace w || w == 0x3F || w == 0x3E) (B.take 1 rest)
-    reserved = endsTarget && BC.map lower target `elem` ["xml", "xml-stylesheet"]
+    reserved = endsTarget && lowerCase target `elem` ["xml", "xml-stylesheet"]
 
 -- | After a @\<!--@. The comment ends at @-->@ or @--!>@, or with the input.
 comment :: B.ByteString -> (Token, B.ByteString)
@@ -457,44 +453,3 @@ quoted s = case B.uncons s of
                     then Quoted (replaceNul x) (B.drop 1 end)
                     else Unclosed (replaceNul x) end
     _ -> NoQuote s
-
---------------------------------------------------------------------------------
--- Characters
-
--- | White space in markup. There is no CR: see 'preprocess'.
-isSpace :: Word8 -> Bool
-isSpace w = w == 0x20 || w == 0x0A || w == 0x09 || w == 0x0C
-{-# INLINE isSpace #-}
-
-skipSpaces :: B.ByteString -> B.ByteString
-skipSpaces = B.dropWhile isSpace
-{-# INLINE skipSpaces #-}
-
-isLetter :: Char -> Bool
-isLetter c = isAsciiLower c || isAsciiUpper c
-
--- | The name of a tag, attribute or doctype: in lower case, without U+0000.
-fixName :: B.ByteString -> B.ByteString
-fixName n
-    | BC.any (\c -> isAsciiUpper c || c == '\0') n = replaceNul (BC.map lower n)
-    | otherwise = n
-
--- | HTML ignores the case of ASCII letters only.
-lower :: Char -> Char
-lower c = if isAsciiUpper c then toLower c else c
-
-replaceNul :: B.ByteString -> B.ByteString
-replaceNul t
-    | B.elem 0 t = BL.toStrict (BB.toLazyByteString (BP.primMapByteStringBounded fixed t))
-    | otherwise = t
-  where
-    fixed = BP.condB (== 0) (BP.liftFixedToBounded replacement) (BP.liftFixedToBounded BP.word8)
-    replacement = const (0xEF, (0xBF, 0xBD)) >$< BP.word8 >*< BP.word8 >*< BP.word8
-
--- | Without this prefix, given in lower case, in any case.
-stripPrefixCI :: B.ByteString -> B.ByteString -> Maybe B.ByteString
-stripPrefixCI p s
-    | B.length s >= B.length p && all same [0 .. B.length p - 1] = Just (BU.unsafeDrop (B.length p) s)
-    | otherwise = Nothing
-  where
-    same i = lower (BC.index s i) == BC.index p i

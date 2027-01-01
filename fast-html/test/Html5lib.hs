@@ -1,5 +1,5 @@
 {- | The tokenizer tests of html5lib. Get them with
-@scripts/fetch-html5lib-tests.sh@; without them, this is skipped.
+@scripts/fetch-tests.sh@; without them, this is skipped.
 -}
 module Html5lib (html5libTests) where
 
