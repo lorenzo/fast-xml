@@ -7,188 +7,41 @@ of the rules are those of the standard, so that the two can be compared:
 What it says about parse errors, scripts and custom elements is left out.
 -}
 module Text.HTML.Fast.Internal.TreeBuilder (
-    Built (..),
     buildDocument,
     buildFragment,
 ) where
 
 import Control.Monad (unless, when)
 import Control.Monad.ST (ST, runST)
-import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Reader (ReaderT (..), asks)
 import Data.ByteString qualified as B
 import Data.Foldable (for_)
-import Data.List (find)
 import Data.Maybe (fromMaybe)
 import Data.Primitive.MutVar
 import Data.Primitive.PrimArray
+import Data.Traversable (for)
 import FlatParse.Stateful (ParserST, liftST, runParserST)
 
+import Text.HTML.Fast.Internal.Build
 import Text.HTML.Fast.Internal.Chars (isSpace, lowerCase, replaceNul)
 import Text.HTML.Fast.Internal.Foreign
 import Text.HTML.Fast.Internal.Formatting
 import Text.HTML.Fast.Internal.Lexer
 import Text.HTML.Fast.Internal.Options (Context (..))
+import Text.HTML.Fast.Internal.Output
 import Text.HTML.Fast.Internal.Quirks (isQuirky)
 import Text.HTML.Fast.Internal.Stack hiding (pop, push)
 import Text.HTML.Fast.Internal.Stack qualified as Stack
 import Text.HTML.Fast.Internal.Tag
 import Text.HTML.Fast.Internal.Tree
-import Text.HTML.Fast.Tokenizer (modeAfter)
 import Text.XML.Fast.Types (Attribute (..), Doctype (Doctype), ExternalID (..), Instruction (..), Misc (..), Prolog (..))
-
---------------------------------------------------------------------------------
--- State
-
-type Build s = ReaderT (Env s) (ST s)
-
-data Env s = Env
-    { scripting :: !Bool
-    , tree :: !(Tree s)
-    , stack :: !(Stack s)
-    , rootElement :: !El
-    , context :: !El
-    -- ^ the element that a fragment is the content of, or 'none'
-    , fields :: !(MutablePrimArray s Int)
-    -- ^ by 'Field'
-    , templateModes :: !(MutVar s [InsertionMode])
-    , formatting :: !(MutVar s Formatting)
-    , textOnly :: !(MutVar s (Maybe Mode))
-    -- ^ how to read the input, in an element that has only text
-    , outside :: !(MutVar s Outside)
-    }
-
--- | A variable that is a number.
-newtype Field a = Field Int
-
-class Number a where
-    toNumber :: a -> Int
-    fromNumber :: Int -> a
-
-instance Number Bool where
-    toNumber b = if b then 1 else 0
-    fromNumber = (/= 0)
-
-instance Number El where
-    toNumber (El i) = i
-    fromNumber = El
-
-instance Number InsertionMode where
-    toNumber = fromEnum
-    fromNumber = toEnum
-
-insertionMode, originalMode :: Field InsertionMode
-insertionMode = Field 0
--- | The one to return to after 'InText'.
-originalMode = Field 1
-
-bodyElement, headElement, formElement :: Field El
-bodyElement = Field 2
-headElement = Field 3
-formElement = Field 4
-
-framesetOk, fosterParenting, quirks, skipNewline :: Field Bool
-framesetOk = Field 5
-fosterParenting = Field 6
-quirks = Field 7
--- | Whether to ignore a line end if that comes next.
-skipNewline = Field 8
-
--- | What is in the document next to the root element.
-data Outside = Outside
-    { beforeDoctype :: [Misc]
-    , theDoctype :: Maybe Doctype
-    , beforeRoot :: [Misc]
-    , afterRoot :: [Misc]
-    -- ^ each of these with the last one first
-    }
-
-data InsertionMode
-    = Initial
-    | BeforeHtml
-    | BeforeHead
-    | InHead
-    | InHeadNoscript
-    | AfterHead
-    | InBody
-    | InText
-    | InTable
-    | InCaption
-    | InColumnGroup
-    | InTableBody
-    | InRow
-    | InCell
-    | InTemplate
-    | AfterBody
-    | InFrameset
-    | AfterFrameset
-    | AfterAfterBody
-    | AfterAfterFrameset
-    deriving (Enum)
-
--- | A token as the rules want it.
-data Input
-    = Start !StartTag
-    | -- | The name is 'noAtom' if no element has it.
-      End !Tag !Atom
-    | -- | all of the text up to the next token of another kind
-      Chars !B.ByteString
-    | -- | a comment or processing instruction, which the rules treat alike
-      Note !Misc
-    | DoctypeInput !DoctypeToken
-    | EndOfFile
-
-data StartTag = StartTag
-    { tag :: !Tag
-    , element :: !El
-    -- ^ made already, as its attributes go there, but not part of the tree
-    , selfClosing :: !Bool
-    }
-
-get :: (Number a) => Field a -> Build s a
-get (Field i) = asks fields >>= \arr -> lift (fromNumber <$> readPrimArray arr i)
-{-# INLINE get #-}
-
-put :: (Number a) => Field a -> a -> Build s ()
-put (Field i) x = asks fields >>= \arr -> lift (writePrimArray arr i (toNumber x))
-{-# INLINE put #-}
-
-getRef :: (Env s -> MutVar s a) -> Build s a
-getRef ref = asks ref >>= lift . readMutVar
-{-# INLINE getRef #-}
-
-modify :: (Env s -> MutVar s a) -> (a -> a) -> Build s ()
-modify ref f = asks ref >>= \r -> lift (modifyMutVar' r f)
-{-# INLINE modify #-}
-
-setRef :: (Env s -> MutVar s a) -> a -> Build s ()
-setRef ref !x = asks ref >>= \r -> lift (writeMutVar r x)
-{-# INLINE setRef #-}
-
-inTree :: (Tree s -> ST s a) -> Build s a
-inTree f = asks tree >>= lift . f
-{-# INLINE inTree #-}
-
-onStack :: (Stack s -> ST s a) -> Build s a
-onStack f = asks stack >>= lift . f
-{-# INLINE onStack #-}
-
-switchTo :: InsertionMode -> Build s ()
-switchTo = put insertionMode
-
--- | If there is such an element.
-with :: El -> (El -> Build s ()) -> Build s ()
-with e act = unless (e == none) (act e)
 
 --------------------------------------------------------------------------------
 -- Running it
 
--- | How to take the result out of the tree: its root, and what is before and after that.
-newtype Built a = Built (forall s. Tree s -> El -> Prolog -> [Misc] -> ST s a)
-
 -- | The input is that of 'Text.HTML.Fast.Tokenizer.preprocess'.
-buildDocument :: Built a -> Bool -> B.ByteString -> a
-buildDocument (Built result) scripts s = runST do
+buildDocument :: Output a -> Bool -> B.ByteString -> a
+buildDocument (Output result) scripts s = runST do
     t <- newTree s
     env <- newEnv scripts t none
     parseWith env s
@@ -197,8 +50,8 @@ buildDocument (Built result) scripts s = runST do
     result t (rootElement env) prolog (reverse (afterRoot o))
 
 -- | The content of this element. It comes in an @html@ element.
-buildFragment :: Built a -> Bool -> Context -> B.ByteString -> a
-buildFragment (Built result) scripts ctxName s = runST do
+buildFragment :: Output a -> Bool -> Context -> B.ByteString -> a
+buildFragment (Output result) scripts ctxName s = runST do
     t <- newTree s
     a <- atomFor t (Raw False n)
     ctx <- newElement t a
@@ -225,12 +78,17 @@ buildFragment (Built result) scripts ctxName s = runST do
 
 newEnv :: Bool -> Tree s -> El -> ST s (Env s)
 newEnv scripts t ctx = do
-    root <- newElement t =<< atomFor t (Raw False (tagName Html))
+    root <- newElement t (atomOf Html)
     st <- newStack
     Stack.push t st (Open root (htmlKey (atomOf Html)))
     fs <- newPrimArray 9
     setPrimArray fs 0 9 0
-    env <- Env scripts t st root ctx fs <$> newMutVar [] <*> newMutVar noFormatting <*> newMutVar Nothing <*> newMutVar (Outside [] Nothing [] [])
+    env <-
+        Env scripts t st root ctx fs
+            <$> newMutVar []
+            <*> newMutVar noFormatting
+            <*> newMutVar Nothing
+            <*> newMutVar (Outside [] Nothing [] [])
     flip runReaderT env do
         switchTo Initial
         for_ [bodyElement, headElement, formElement] (`put` none)
@@ -244,37 +102,35 @@ parseWith env s = () <$ runParserST (run env) () 0 s
 run :: Env s -> ParserST s () () ()
 run env = go
   where
-    t = tree env
+    build act = liftST (runReaderT act env)
     go = do
-        mode <- liftST (runReaderT inputMode env)
+        mode <- build inputMode
         lexeme mode >>= \case
             StartOf n -> do
-                e <- liftST (newElement t =<< atomFor t n)
-                attributesWith (\_ a v -> let !a' = rawName a; !v' = rawValue v in liftST (addAttribute t e a' v')) () >>= \case
-                    Unfinished -> finish
+                e <- build (inTree \t -> newElement t =<< atomFor t n)
+                let add _ a v = let !a' = rawName a; !v' = rawValue v in build (inTree \t -> addAttribute t e a' v')
+                attributesWith add () >>= \case
                     Attributes _ closing -> do
-                        liftST (dropRepeats t e)
-                        kind <- liftST (elTag t e)
-                        next (Start (StartTag kind e closing))
+                        build (inTree (`dropRepeats` e))
+                        t <- build (tagAt e)
+                        next (Start (StartTag t e closing))
+                    Unfinished -> finish
             EndOf n ->
                 attributesWith (\_ _ _ -> pure ()) () >>= \case
-                    Unfinished -> finish
                     Attributes _ _ -> do
-                        a <- liftST (existingAtom t n)
+                        a <- build (inTree (`existingAtom` n))
                         next (End (tagOf a) a)
+                    Unfinished -> finish
             Characters x -> do
-                skip <- liftST (runReaderT (get skipNewline) env)
-                case if skip then B.stripPrefix "\n" x else Nothing of
-                    Just x'
-                        | B.null x' -> liftST (runReaderT (put skipNewline False) env) >> go
-                        | otherwise -> next (Chars x')
-                    Nothing -> next (Chars x)
+                skip <- build (get skipNewline)
+                let x' = if skip then fromMaybe x (B.stripPrefix "\n" x) else x
+                if B.null x' then build (put skipNewline False) >> go else next (Chars x')
             CommentOf x -> next (Note (MiscComment x))
             InstructionOf target x -> next (Note (MiscInstruction (Instruction target x)))
             DoctypeOf d -> next (DoctypeInput d)
             InputEnd -> finish
-    next input = liftST (runReaderT (put skipNewline False >> dispatch input) env) >> go
-    finish = liftST (runReaderT (dispatch EndOfFile) env)
+    next input = build (put skipNewline False >> dispatch input) >> go
+    finish = build (dispatch EndOfFile)
 
 inputMode :: Build s Mode
 inputMode =
@@ -283,14 +139,6 @@ inputMode =
         Nothing -> do
             ns <- namespaceOf =<< adjustedCurrent
             pure (if ns == HTML then Markup else ForeignMarkup)
-
--- | How to read what is in this HTML element, if that is only text.
-textMode :: Bool -> Tag -> Maybe Mode
-textMode scripts t
-    | t == Noscript = if scripts then Just (RawText (Just (tagName t))) else Nothing
-    | otherwise = case modeAfter (tagName t) of
-        Markup -> Nothing
-        m -> Just m
 
 -- | The tree construction dispatcher.
 dispatch :: Input -> Build s ()
@@ -349,270 +197,6 @@ rules = \case
     AfterAfterFrameset -> afterAfterFrameset
 
 --------------------------------------------------------------------------------
--- The stack of open elements
-
-tagAt :: El -> Build s Tag
-tagAt e = inTree (`elTag` e)
-
-namespaceOf :: El -> Build s Namespace
-namespaceOf e = inTree (`elNamespace` e)
-
-current :: Build s El
-current = onStack \st -> do
-    n <- height st
-    openEl <$> openAt st (n - 1)
-
-currentTag :: Build s Tag
-currentTag = tagAt =<< current
-
--- | For a fragment, its context in place of the root.
-adjustedCurrent :: Build s El
-adjustedCurrent = do
-    ctx <- asks context
-    n <- onStack height
-    if n == 1 && ctx /= none then pure ctx else current
-
--- | Open an HTML element.
-pushEl :: Tag -> El -> Build s ()
-pushEl t e = do
-    a <- if t == Ordinary then inTree (`elName` e) else pure (atomOf t)
-    pushOpen (Open e (htmlKey a))
-
-pushOpen :: Open -> Build s ()
-pushOpen o = asks tree >>= \t -> onStack \st -> Stack.push t st o
-
--- | Pop the current element, but never the root.
-pop :: Build s ()
-pop = do
-    n <- onStack height
-    unless (n == 1) (asks tree >>= \t -> onStack (Stack.pop t))
-
-removeEl :: El -> Build s ()
-removeEl e = asks tree >>= \t -> onStack \st -> remove t st e
-
-isOpen :: El -> Build s Bool
-isOpen e = (>= 0) <$> inTree (`position` e)
-
--- | Pop all elements from this position on, but never the root.
-popFrom :: Int -> Build s ()
-popFrom n = asks tree >>= \t -> onStack \st -> unwind t st (max 1 n)
-
--- | Pop elements while the current one is none of these.
-popTo :: [Tag] -> Build s ()
-popTo ts = popFrom . (+ 1) =<< onStack (`lastOpenOf` ts)
-{-# INLINE popTo #-}
-
--- | Pop elements up to and including one of these.
-popThrough :: [Tag] -> Build s ()
-popThrough ts = popFrom =<< onStack (`lastOpenOf` ts)
-{-# INLINE popThrough #-}
-
-isInScope :: Tag -> Build s Bool
-isInScope t = isAnyInScope [t]
-{-# INLINE isInScope #-}
-
-isAnyInScope :: [Tag] -> Build s Bool
-isAnyInScope ts = onStack \st -> (>=) <$> lastOpenOf st ts <*> bound st Scope
-{-# INLINE isAnyInScope #-}
-
--- | Whether the last of the first elements comes after each of the second, if that is an open one.
-isAfter :: [Tag] -> [Tag] -> Build s Bool
-isAfter ts bounds = onStack \st -> do
-    n <- lastOpenOf st ts
-    m <- lastOpenOf st bounds
-    pure (n >= 0 && n >= m)
-{-# INLINE isAfter #-}
-
-isInListItemScope :: Tag -> Build s Bool
-isInListItemScope t = (&&) <$> isInScope t <*> isAfter [t] [Ol, Ul]
-{-# INLINE isInListItemScope #-}
-
-isInTableScope :: Tag -> Build s Bool
-isInTableScope t = isAnyInTableScope [t]
-{-# INLINE isInTableScope #-}
-
-isAnyInTableScope :: [Tag] -> Build s Bool
-isAnyInTableScope ts = isAfter ts [Html, Table, Template]
-{-# INLINE isAnyInTableScope #-}
-
-isPInButtonScope :: Build s Bool
-isPInButtonScope = (&&) <$> isInScope P <*> isAfter [P] [Button]
-
-isTemplateOpen :: Build s Bool
-isTemplateOpen = (>= 0) <$> onStack (`lastOpenOf` [Template])
-
--- | Where the form element pointer is not used.
-inTemplateContents :: Build s Bool
-inTemplateContents = do
-    open <- isTemplateOpen
-    ctx <- contextTag
-    pure (open || ctx == Just Template)
-
-contextTag :: Build s (Maybe Tag)
-contextTag = do
-    ctx <- asks context
-    if ctx == none then pure Nothing else Just <$> tagAt ctx
-
-isFragment :: Build s Bool
-isFragment = asks ((/= none) . context)
-
-closeP :: Build s ()
-closeP = do
-    p <- isPInButtonScope
-    when p do
-        generateImpliedEndTags (except P)
-        popThrough [P]
-
--- | Given the elements whose end tags can be left out.
-generateImpliedEndTags :: TagSet -> Build s ()
-generateImpliedEndTags ts = do
-    t <- currentTag
-    when (t `member` ts) (pop >> generateImpliedEndTags ts)
-
-implied, impliedThoroughly :: TagSet
-implied = tags impliedTags
-impliedThoroughly = tags (impliedTags ++ [Caption, Colgroup, Tbody, Td, Tfoot, Th, Thead, Tr])
-
-except :: Tag -> TagSet
-except t = without t implied
-
-impliedTags :: [Tag]
-impliedTags = [Dd, Dt, Li, Optgroup, Option, P, Rb, Rp, Rt, Rtc]
-
-{- | By the last open element that this depends on, or else by the root, for
-which the context of a fragment stands in.
--}
-resetInsertionMode :: Build s ()
-resetInsertionMode = do
-    hasHead <- (/= none) <$> get headElement
-    templates <- getRef templateModes
-    last' <- onStack (`lastOpenOf` [Td, Th, Tr, Tbody, Thead, Tfoot, Caption, Colgroup, Table, Template, Head, Body, Frameset])
-    let isLast = last' < 1
-    t <-
-        if isLast
-            then fromMaybe Html <$> contextTag
-            else tagAt . openEl =<< onStack (`openAt` last')
-    switchTo case t of
-        Td | not isLast -> InCell
-        Th | not isLast -> InCell
-        Tr -> InRow
-        Tbody -> InTableBody
-        Thead -> InTableBody
-        Tfoot -> InTableBody
-        Caption -> InCaption
-        Colgroup -> InColumnGroup
-        Table -> InTable
-        Template | mode : _ <- templates -> mode
-        Head | not isLast -> InHead
-        Frameset -> InFrameset
-        Html -> if hasHead then AfterHead else BeforeHead
-        _ -> InBody
-
---------------------------------------------------------------------------------
--- Creating and inserting nodes
-
--- | A start tag that is not in the input.
-bare :: Tag -> Build s StartTag
-bare t = do
-    e <- inTree \tr -> newElement tr =<< atomFor tr (Raw False (tagName t))
-    pure (StartTag t e False)
-
--- | The appropriate place for inserting a node.
-insertionPlace :: Build s Place
-insertionPlace = insertionPlaceIn =<< current
-
--- | The same, as if this is the current element.
-insertionPlaceIn :: El -> Build s Place
-insertionPlaceIn e = do
-    foster <- get fosterParenting
-    t <- if foster then tagAt e else pure Ordinary
-    if t `elem` [Table, Tbody, Tfoot, Thead, Tr]
-        then do
-            template <- onStack (`lastOpenOf` [Template])
-            table <- onStack (`lastOpenOf` [Table])
-            let at n = openEl <$> onStack (`openAt` n)
-            if
-                | template > table -> (`Place` none) <$> at template
-                | table < 0 -> (`Place` none) <$> at 0
-                | otherwise -> do
-                    x <- at table
-                    p <- inTree (`parentOf` x)
-                    -- there is always the root above a table
-                    if p == none then (`Place` none) <$> at (table - 1) else pure (Place p x)
-        else pure (Place e none)
-
-insertHtml :: StartTag -> Build s El
-insertHtml (StartTag t e _) = do
-    insertVoid e
-    pushEl t e
-    pure e
-
-insertHtml_ :: StartTag -> Build s ()
-insertHtml_ s = () <$ insertHtml s
-
--- | Insert an element that nothing can be in.
-insertVoid :: El -> Build s ()
-insertVoid e = do
-    p <- insertionPlace
-    inTree \t -> place t p e
-
-insertText :: B.ByteString -> Build s ()
-insertText x = unless (B.null x) do
-    p <- insertionPlace
-    inTree \t -> placeText t p x
-
-insertNote :: Misc -> Build s ()
-insertNote m = do
-    p <- insertionPlace
-    inTree \t -> placeNote t p m
-
-insertForeign :: Namespace -> StartTag -> Build s ()
-insertForeign ns s = do
-    let e = element s
-    a <- inTree \t -> do
-        a <- elName t e
-        n <- atomName t a
-        renameAttributes t e (foreignAttribute ns)
-        as <- if ns == MathML && n == "annotation-xml" then attributesOf t e else pure []
-        let n' = foreignName ns n
-        setKind t e ns (foreignTag ns n' as) =<< if n' == n then pure a else atomFor t (Raw False n')
-        pure a
-    insertVoid e
-    unless (selfClosing s) (pushOpen (Open e (foreignKey a)))
-
-foreignTag :: Namespace -> B.ByteString -> [Attribute] -> Tag
-foreignTag ns n as = case ns of
-    SVG | n `elem` ["foreignObject", "desc", "title"] -> HtmlPoint
-    MathML
-        | n `elem` ["mi", "mo", "mn", "ms", "mtext"] -> MathTextPoint
-        | n == "annotation-xml" -> if holdsHtml then HtmlPoint else AnnotationXml
-    _ -> Foreign
-  where
-    holdsHtml = fmap lowerCase (valueOf "encoding" as) `elem` [Just "text/html", Just "application/xhtml+xml"]
-
--- | For elements that contain only text.
-insertTextOnly :: StartTag -> Build s ()
-insertTextOnly s = do
-    insertHtml_ s
-    scripts <- asks scripting
-    setRef textOnly (textMode scripts (tag s))
-    put originalMode =<< get insertionMode
-    switchTo InText
-
-attributes :: StartTag -> Build s [Attribute]
-attributes s = inTree (`attributesOf` element s)
-
-valueOf :: B.ByteString -> [Attribute] -> Maybe B.ByteString
-valueOf n as = attrValue <$> find ((== n) . attrName) as
-
--- | Add the attributes of a tag to an element that is there already.
-addTo :: El -> StartTag -> Build s ()
-addTo e s = attributes s >>= \as -> inTree \t -> addLater t as e
-
-notFramesetOk :: Build s ()
-notFramesetOk = put framesetOk False
-
---------------------------------------------------------------------------------
 -- Formatting
 
 formattingTags :: TagSet
@@ -631,13 +215,11 @@ reconstruct = do
     active <- getRef formatting
     old <- inTree (`closedOnes` active)
     unless (null old) do
-        new <- for' old \e -> do
+        new <- for old \e -> do
             e' <- inTree (`copyElement` e)
-            t <- tagAt e'
-            insertHtml (StartTag t e' False)
+            insertElement e'
+            pure e'
         modify formatting (reopened new)
-  where
-    for' = flip traverse
 
 -- | The adoption agency algorithm, for formatting elements that end where they should not.
 adoptionAgency :: Tag -> Build s ()
@@ -788,34 +370,26 @@ inHead = \case
     Chars t -> spaceThen t leave
     Note m -> insertNote m
     DoctypeInput _ -> pure ()
-    input@(Start s) -> case tag s of
-        Html -> inBody input
-        Base -> insertVoid (element s)
-        Basefont -> insertVoid (element s)
-        Bgsound -> insertVoid (element s)
-        Link -> insertVoid (element s)
-        Meta -> insertVoid (element s)
-        Title -> insertTextOnly s
-        Noframes -> insertTextOnly s
-        Style -> insertTextOnly s
-        Script -> insertTextOnly s
-        Noscript -> do
+    input@(Start s)
+        | tag s == Html -> inBody input
+        | tag s `elem` [Base, Basefont, Bgsound, Link, Meta] -> insertVoid (element s)
+        | tag s `elem` [Title, Noframes, Style, Script] -> insertTextOnly s
+        | tag s == Noscript -> do
             scripts <- asks scripting
             if scripts then insertTextOnly s else insertHtml_ s >> switchTo InHeadNoscript
-        Template -> do
+        | tag s == Template -> do
             insertHtml_ s
             modify formatting pushMarker
             notFramesetOk
             switchTo InTemplate
             modify templateModes (InTemplate :)
-        Head -> pure ()
-        _ -> leave >> process input
+        | tag s == Head -> pure ()
+        | otherwise -> leave >> process input
     input@(End t _)
         | t == Head -> leave
         | t `elem` [Body, Html, Br] -> leave >> process input
         | t == Template -> do
-            open <- isTemplateOpen
-            when open do
+            whenM isTemplateOpen do
                 generateImpliedEndTags impliedThoroughly
                 closeTemplate
         | otherwise -> pure ()
@@ -856,7 +430,7 @@ afterHead = \case
         | tag s == Frameset -> insertHtml_ s >> switchTo InFrameset
         | tag s `member` headContent -> do
             h <- get headElement
-            with h (pushEl Head)
+            with h (pushEl)
             inHead input
             with h removeEl
         | tag s == Head -> pure ()
@@ -936,8 +510,7 @@ startInBody s
         insertHtml_ s
         setRef textOnly (Just PlainText)
     | is Button = do
-        open <- isInScope Button
-        when open do
+        whenM (isInScope Button) do
             generateImpliedEndTags implied
             popThrough [Button]
         ordinary
@@ -947,13 +520,11 @@ startInBody s
         for_ active \a -> do
             adoptionAgency A
             modify formatting (delete a)
-            o <- isOpen a
-            when o (removeEl a)
+            whenM (isOpen a) (removeEl a)
         insertFormatting s
     | is Nobr = do
         reconstruct
-        open <- isInScope Nobr
-        when open (adoptionAgency Nobr)
+        whenM (isInScope Nobr) (adoptionAgency Nobr)
         insertFormatting s
     | among formattingTags = insertFormatting s
     | among (tags [Applet, Marquee, Object]) = do
@@ -961,8 +532,7 @@ startInBody s
         modify formatting pushMarker
         notFramesetOk
     | is Table = do
-        quirky <- get quirks
-        unless quirky closeP
+        unlessM (get quirks) closeP
         insertHtml_ s
         notFramesetOk
         switchTo InTable
@@ -971,17 +541,15 @@ startInBody s
         _ <- closeSelect
         reconstruct
         insertVoid (element s)
-        hidden <- isHidden s
-        unless hidden notFramesetOk
+        unlessM (isHidden s) notFramesetOk
     | among (tags [Param, Source, Track]) = insertVoid (element s)
     | is Hr = do
         closeP
-        select <- isInScope Select
-        when select (generateImpliedEndTags implied)
+        whenM (isInScope Select) (generateImpliedEndTags implied)
         insertVoid (element s)
         notFramesetOk
     | is Image = do
-        inTree \t -> setKind t (element s) HTML Img =<< atomFor t (Raw False (tagName Img))
+        inTree \t -> setKind t (element s) HTML Img (atomOf Img)
         startInBody s{tag = Img}
     | is Textarea = do
         insertTextOnly s
@@ -997,9 +565,7 @@ startInBody s
     | is Noscript = do
         scripts <- asks scripting
         if scripts then insertTextOnly s else ordinary
-    | is Select = unlessInSelect do
-        open <- closeSelect
-        unless open (ordinary >> notFramesetOk)
+    | is Select = unlessInSelect (unlessM closeSelect (ordinary >> notFramesetOk))
     | among (tags [Option, Optgroup]) = do
         select <- isInScope Select
         t <- currentTag
@@ -1030,8 +596,7 @@ startInBody s
         pure open
 
     inRuby ts = do
-        ruby <- isInScope Ruby
-        when ruby (generateImpliedEndTags ts)
+        whenM (isInScope Ruby) (generateImpliedEndTags ts)
         insertHtml_ s
 
     -- of a list, after any of these items before it
@@ -1070,19 +635,14 @@ endInBody t n
     | t == Ordinary = anyOtherEndTag n
     | t == Template = inHead (End t n)
     | t `elem` [Body, Html] = do
-        body <- isInScope Body
-        when body do
+        whenM (isInScope Body) do
             switchTo AfterBody
             when (t == Html) (process (End t n))
-    | t `member` closedInScope = do
-        open <- isInScope t
-        when open (close implied [t])
+    | t `member` closedInScope = whenM (isInScope t) (close implied [t])
     | t == Form = do
         template <- inTemplateContents
         if template
-            then do
-                open <- isInScope Form
-                when open (close implied [Form])
+            then whenM (isInScope Form) (close implied [Form])
             else do
                 form <- get formElement
                 put formElement none
@@ -1093,22 +653,14 @@ endInBody t n
                         generateImpliedEndTags implied
                         removeEl e
     | t == P = do
-        open <- isPInButtonScope
-        unless open (insertHtml_ =<< bare P)
+        unlessM isPInButtonScope (insertHtml_ =<< bare P)
         closeP
-    | t == Li = do
-        open <- isInListItemScope Li
-        when open (close (except Li) [Li])
-    | t `elem` [Dd, Dt] = do
-        open <- isInScope t
-        when open (close (except t) [t])
-    | t `member` headingSet = do
-        open <- isAnyInScope headings
-        when open (close implied headings)
+    | t == Li = whenM (isInListItemScope Li) (close (except Li) [Li])
+    | t `elem` [Dd, Dt] = whenM (isInScope t) (close (except t) [t])
+    | t `member` headingSet = whenM (isAnyInScope headings) (close implied headings)
     | t `member` formattingTags = adoptionAgency t
     | t `elem` [Applet, Marquee, Object] = do
-        open <- isInScope t
-        when open do
+        whenM (isInScope t) do
             close implied [t]
             modify formatting clearToMarker
     | t == Br = startInBody =<< bare Br
@@ -1147,35 +699,29 @@ inTable input = case input of
     Note m -> insertNote m
     DoctypeInput _ -> pure ()
     EndOfFile -> inBody input
-    Start s -> case tag s of
-        Caption -> do
+    Start s
+        | tag s == Caption -> do
             clearToTable
             modify formatting pushMarker
             insertHtml_ s
             switchTo InCaption
-        Colgroup -> clearToTable >> insertHtml_ s >> switchTo InColumnGroup
-        Col -> clearToTable >> (insertHtml_ =<< bare Colgroup) >> switchTo InColumnGroup >> process input
-        Tbody -> section s
-        Tfoot -> section s
-        Thead -> section s
-        Td -> (section =<< bare Tbody) >> process input
-        Th -> (section =<< bare Tbody) >> process input
-        Tr -> (section =<< bare Tbody) >> process input
-        Table -> closeTable (process input)
-        Style -> inHead input
-        Script -> inHead input
-        Template -> inHead input
-        Input -> do
+        | tag s == Colgroup -> columnGroup s
+        | tag s == Col -> (columnGroup =<< bare Colgroup) >> process input
+        | tag s `elem` sections -> section s
+        | tag s `elem` [Td, Th, Tr] -> (section =<< bare Tbody) >> process input
+        | tag s == Table -> closeTable (process input)
+        | tag s `elem` [Style, Script, Template] -> inHead input
+        | tag s == Input -> do
             hidden <- isHidden s
             if hidden then insertVoid (element s) else anythingElse
-        Form -> do
+        | tag s == Form -> do
             template <- inTemplateContents
             form <- get formElement
             when (template || form == none) do
                 e <- insertHtml s
                 unless template (put formElement e)
                 pop
-        _ -> anythingElse
+        | otherwise -> anythingElse
     End t _
         | t == Table -> closeTable (pure ())
         | t == Template -> inHead input
@@ -1183,10 +729,10 @@ inTable input = case input of
         | otherwise -> anythingElse
   where
     clearToTable = popTo [Table, Template]
+    columnGroup s = clearToTable >> insertHtml_ s >> switchTo InColumnGroup
     section s = clearToTable >> insertHtml_ s >> switchTo InTableBody
     closeTable next = do
-        open <- isInTableScope Table
-        when open do
+        whenM (isInTableScope Table) do
             popThrough [Table]
             resetInsertionMode
             next
@@ -1208,8 +754,7 @@ inCaption input = case input of
     _ -> inBody input
   where
     close next = do
-        open <- isInTableScope Caption
-        when open do
+        whenM (isInTableScope Caption) do
             generateImpliedEndTags implied
             popThrough [Caption]
             modify formatting clearToMarker
@@ -1253,16 +798,11 @@ inTableBody input = case input of
     Start s
         | tag s == Tr -> row s
         | tag s `elem` [Th, Td] -> (row =<< bare Tr) >> process input
-        | tag s `elem` [Caption, Col, Colgroup, Tbody, Tfoot, Thead] -> do
-            open <- isAnyInTableScope sections
-            when open (leave >> process input)
+        | tag s `elem` [Caption, Col, Colgroup, Tbody, Tfoot, Thead] ->
+            whenM (isAnyInTableScope sections) (leave >> process input)
     End t _
-        | t `elem` sections -> do
-            open <- isInTableScope t
-            when open leave
-        | t == Table -> do
-            open <- isAnyInTableScope sections
-            when open (leave >> process input)
+        | t `elem` sections -> whenM (isInTableScope t) leave
+        | t == Table -> whenM (isAnyInTableScope sections) (leave >> process input)
         | t `elem` [Body, Caption, Col, Colgroup, Html, Td, Th, Tr] -> pure ()
     _ -> inTable input
   where
@@ -1285,16 +825,13 @@ inRow input = case input of
     End t _
         | t == Tr -> leave (pure ())
         | t == Table -> leave (process input)
-        | t `elem` sections -> do
-            open <- isInTableScope t
-            when open (leave (process input))
+        | t `elem` sections -> whenM (isInTableScope t) (leave (process input))
         | t `elem` [Body, Caption, Col, Colgroup, Html, Td, Th] -> pure ()
     _ -> inTable input
   where
     clearToRow = popTo [Tr, Template]
     leave next = do
-        open <- isInTableScope Tr
-        when open do
+        whenM (isInTableScope Tr) do
             clearToRow
             pop
             switchTo InTableBody
@@ -1304,13 +841,9 @@ inCell :: Input -> Build s ()
 inCell input = case input of
     Start s | tag s `member` tableParts -> close [Td, Th] >> process input
     End t _
-        | t `elem` [Td, Th] -> do
-            open <- isInTableScope t
-            when open (close [t])
+        | t `elem` [Td, Th] -> whenM (isInTableScope t) (close [t])
         | t `elem` [Body, Caption, Col, Colgroup, Html] -> pure ()
-        | t `elem` [Table, Tbody, Tfoot, Thead, Tr] -> do
-            open <- isInTableScope t
-            when open (close [Td, Th] >> process input)
+        | t `elem` [Table, Tbody, Tfoot, Thead, Tr] -> whenM (isInTableScope t) (close [Td, Th] >> process input)
     _ -> inBody input
   where
     close ts = do
@@ -1324,24 +857,17 @@ inTemplate input = case input of
     Start s
         | tag s `member` headContent -> inHead input
         | otherwise -> do
-            let mode = case tag s of
-                    Caption -> InTable
-                    Colgroup -> InTable
-                    Tbody -> InTable
-                    Tfoot -> InTable
-                    Thead -> InTable
-                    Col -> InColumnGroup
-                    Tr -> InTableBody
-                    Td -> InRow
-                    Th -> InRow
-                    _ -> InBody
+            let mode
+                    | tag s `elem` Caption : Colgroup : sections = InTable
+                    | tag s == Col = InColumnGroup
+                    | tag s == Tr = InTableBody
+                    | tag s `elem` [Td, Th] = InRow
+                    | otherwise = InBody
             modify templateModes ((mode :) . drop 1)
             switchTo mode
             process input
     End t _ -> when (t == Template) (inHead input)
-    EndOfFile -> do
-        open <- isTemplateOpen
-        when open (closeTemplate >> process EndOfFile)
+    EndOfFile -> whenM isTemplateOpen (closeTemplate >> process EndOfFile)
     _ -> inBody input
 
 afterBody :: Input -> Build s ()
@@ -1355,9 +881,7 @@ afterBody input = case input of
         inTree \t -> placeNote t (Place root none) m
     DoctypeInput _ -> pure ()
     Start s | tag s == Html -> inBody input
-    End Html _ -> do
-        fragment <- isFragment
-        unless fragment (switchTo AfterAfterBody)
+    End Html _ -> unlessM isFragment (switchTo AfterAfterBody)
     EndOfFile -> pure ()
     _ -> switchTo InBody >> process input
 
@@ -1422,7 +946,10 @@ inForeign input = case input of
         unless (B.all (\w -> isSpace w || w == 0) t) notFramesetOk
     Note m -> insertNote m
     Start s -> do
-        ends <- if tag s == Font then any ((`elem` ["color", "face", "size"]) . attrName) <$> attributes s else pure (tag s `member` htmlOnly)
+        ends <-
+            if tag s == Font
+                then any ((`elem` ["color", "face", "size"]) . attrName) <$> attributes s
+                else pure (tag s `member` htmlOnly)
         if ends
             then leave
             else do

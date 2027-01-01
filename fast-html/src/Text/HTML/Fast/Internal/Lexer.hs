@@ -250,7 +250,7 @@ markup = \case
     _ -> pure InputEnd
   where
     tagNameHere :: P Raw
-    tagNameHere = withByteString (skipNoting endsTagName isOddInName) \odd' n -> pure (Raw odd' n)
+    tagNameHere = withRaw (skipNoting endsTagName isOddInName) pure
 {-# INLINE markup #-}
 
 -- | What is no proper comment, but ends up as one: everything up to a @>@.
@@ -331,30 +331,33 @@ attributesWith add = go
                 d <- peekByteAt 1
                 if d == 0x3E then skipBytes 2 >> pure (Attributes acc True) else skipBytes 1 >> go acc
             | c < 0 -> pure Unfinished
-            | otherwise ->
-                -- a '=' where a name should start is the start of the name
-                withByteString (attributeName (c == 0x3D)) \odd' n -> do
-                    skipWhile isSpace
-                    e <- peekByte
-                    if e /= 0x3D
-                        then add acc (Raw odd' n) (Raw False B.empty) >>= go
-                        else do
-                            skipBytes 1 >> skipWhile isSpace
-                            q <- peekByte
-                            if q == 0x22 || q == 0x27
-                                then do
-                                    skipBytes 1
-                                    withByteString (skipNoting (== fromIntegral q) isOddInValue) \oddValue v -> do
-                                        end <- peekByte
-                                        skipBytes 1
-                                        if end < 0 then pure Unfinished else add acc (Raw odd' n) (Raw oddValue v) >>= go
-                                else do
-                                    withByteString (skipNoting (\w -> w == 0x3E || isSpace w) isOddInValue) \oddValue v -> do
-                                        end <- peekByte
-                                        if end < 0 then pure Unfinished else add acc (Raw odd' n) (Raw oddValue v) >>= go
-    attributeName equals = when equals (skipBytes 1) >> skipNoting (\w -> w <= 0x3E && (w == 0x3D || endsTagName w)) isOddInName
-    isOddInValue w = w == 0x26 || w == 0
+            | otherwise -> withRaw (attributeName c) \n -> withValue (pure Unfinished) \v -> add acc n v >>= go
+    -- a '=' where a name should start is the start of the name
+    attributeName c = when (c == 0x3D) (skipBytes 1) >> skipNoting (\w -> w <= 0x3E && (w == 0x3D || endsTagName w)) isOddInName
 {-# INLINE attributesWith #-}
+
+-- | After the name of an attribute: go on with its value, or as the first says at the end of the input.
+withValue :: ParserT st r e a -> (Raw -> ParserT st r e a) -> ParserT st r e a
+withValue atEnd use = do
+    skipWhile isSpace
+    c <- peekByte
+    if c /= 0x3D then use (Raw False B.empty) else do
+        skipBytes 1 >> skipWhile isSpace
+        q <- peekByte
+        if q == 0x22 || q == 0x27
+            then do
+                skipBytes 1
+                withRaw (skipNoting (== fromIntegral q) isOddInValue) \v -> unlessAtEnd (skipBytes 1 >> use v)
+            else withRaw (skipNoting (\w -> w == 0x3E || isSpace w) isOddInValue) \v -> unlessAtEnd (use v)
+  where
+    isOddInValue w = w == 0x26 || w == 0
+    unlessAtEnd act = peekByte >>= \c -> if c < 0 then atEnd else act
+{-# INLINE withValue #-}
+
+-- | What this skips, which tells whether that has to change.
+withRaw :: ParserT st r e Bool -> (Raw -> ParserT st r e a) -> ParserT st r e a
+withRaw skip use = withByteString skip \isOdd s -> use (Raw isOdd s)
+{-# INLINE withRaw #-}
 
 --------------------------------------------------------------------------------
 -- Elements that contain only text

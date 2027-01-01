@@ -7,7 +7,8 @@ description:
   the tree that browsers make of any page, with missing end tags, misplaced
   elements and unknown entities, and never fails. It passes the tokenizer
   tests of html5lib and the tree construction tests of the web platform
-  tests, except those that run scripts.
+  tests, except those that run scripts or need @\<selectedcontent>@ to copy
+  an option.
 
   The tree is that of @fast-xml@, ordinary or compact, with its functions for
   queries. The tokenizer can be used without the tree. For XHTML that is well-formed XML,
@@ -46,12 +47,14 @@ library
     Text.HTML.Fast.Compact
     Text.HTML.Fast.Tokenizer
   other-modules:
+    Text.HTML.Fast.Internal.Build
     Text.HTML.Fast.Internal.CharRef
     Text.HTML.Fast.Internal.Chars
     Text.HTML.Fast.Internal.Foreign
     Text.HTML.Fast.Internal.Formatting
     Text.HTML.Fast.Internal.Lexer
     Text.HTML.Fast.Internal.Options
+    Text.HTML.Fast.Internal.Output
     Text.HTML.Fast.Internal.Quirks
     Text.HTML.Fast.Internal.Scan
     Text.HTML.Fast.Internal.Stack
@@ -59,7 +62,7 @@ library
     Text.HTML.Fast.Internal.Tree
     Text.HTML.Fast.Internal.TreeBuilder
   build-depends:
-        base         >= 4.18 && < 5
+      base         >= 4.18 && < 5
     , bytestring   >= 0.11.2 && < 0.13
     , containers   >= 0.6 && < 0.9
     , deepseq      >= 1.4 && < 1.7

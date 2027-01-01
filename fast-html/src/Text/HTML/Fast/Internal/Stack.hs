@@ -19,7 +19,6 @@ module Text.HTML.Fast.Internal.Stack (
     -- * Where the last element is
     lastOpen,
     lastOpenOf,
-    scopeStart,
     Bound (..),
     bound,
     special,
@@ -61,8 +60,14 @@ data Open = Open {openEl :: !El, openKey :: !Key}
 --   2  the position of the last element under it with the same key, or -1
 --   3- the position of the last element that each 'Bound' is about, itself included
 
-entrySize :: Int
+elementSlot, keySlot, hiddenSlot, entrySize :: Int
+elementSlot = 0
+keySlot = 1
+hiddenSlot = 2
 entrySize = 8
+
+boundSlot :: Bound -> Int
+boundSlot b = 3 + fromEnum b
 
 -- | Elements that a search stops at.
 data Bound
@@ -98,12 +103,11 @@ push t st (Open e@(El i) (Key key)) = do
     tag <- elTag t e
     ns <- elNamespace t e
     let at = n * entrySize
-        setBound b here = do
-            x <- if here then pure n else if n == 0 then pure (-1) else readPrimArray es (at - entrySize + 3 + fromEnum b)
-            writePrimArray es (at + 3 + fromEnum b) x
-    writePrimArray es at i
-    writePrimArray es (at + 1) key
-    writePrimArray es (at + 2) =<< readPrimArray ls key
+        below b = if n == 0 then pure (-1) else readPrimArray es (at - entrySize + boundSlot b)
+        setBound b here = writePrimArray es (at + boundSlot b) =<< if here then pure n else below b
+    writePrimArray es (at + elementSlot) i
+    writePrimArray es (at + keySlot) key
+    writePrimArray es (at + hiddenSlot) =<< readPrimArray ls key
     setBound Scope (tag `member` scopeBounds)
     setBound Special (tag `member` special)
     setBound Item (tag `member` itemBounds)
@@ -134,9 +138,9 @@ pop t st = do
     es <- readMutVar (entries st)
     ls <- readMutVar (lastOnes st)
     let at = n * entrySize
-    key <- readPrimArray es (at + 1)
-    writePrimArray ls key =<< readPrimArray es (at + 2)
-    i <- readPrimArray es at
+    key <- readPrimArray es (at + keySlot)
+    writePrimArray ls key =<< readPrimArray es (at + hiddenSlot)
+    i <- readPrimArray es (at + elementSlot)
     setPosition t (El i) (-1)
     writePrimArray (count st) 0 n
 
@@ -157,7 +161,8 @@ remove t st e = do
 openAt :: Stack s -> Int -> ST s Open
 openAt st n = do
     es <- readMutVar (entries st)
-    Open . El <$> readPrimArray es (n * entrySize) <*> (Key <$> readPrimArray es (n * entrySize + 1))
+    let at = n * entrySize
+    Open . El <$> readPrimArray es (at + elementSlot) <*> (Key <$> readPrimArray es (at + keySlot))
 {-# INLINE openAt #-}
 
 -- | From this position on, up to the current element.
@@ -192,13 +197,8 @@ bound :: Stack s -> Bound -> ST s Int
 bound st b = do
     n <- height st
     es <- readMutVar (entries st)
-    readPrimArray es ((n - 1) * entrySize + 3 + fromEnum b)
+    readPrimArray es ((n - 1) * entrySize + boundSlot b)
 {-# INLINE bound #-}
-
--- | The elements from this position on are in scope.
-scopeStart :: Stack s -> ST s Int
-scopeStart st = bound st Scope
-{-# INLINE scopeStart #-}
 
 scopeBounds :: TagSet
 scopeBounds =

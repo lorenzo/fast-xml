@@ -41,7 +41,7 @@ module Text.HTML.Fast.Compact (
 import Data.ByteString (ByteString)
 
 import Text.HTML.Fast.Internal.Options
-import Text.HTML.Fast.Internal.Tree (compact)
+import Text.HTML.Fast.Internal.Output (compactOutput)
 import Text.HTML.Fast.Internal.TreeBuilder
 import Text.HTML.Fast.Tokenizer (preprocess)
 import Text.XML.Fast.Compact hiding (parse, parseWith)
@@ -51,11 +51,11 @@ parse :: ByteString -> Document
 parse = parseWith defaultParseOptions
 
 parseWith :: ParseOptions -> ByteString -> Document
-parseWith opts = buildDocument (Built compact) (optScripting opts) . preprocess
+parseWith opts = buildDocument compactOutput (optScripting opts) . preprocess
 
 -- | Parse HTML that is not a whole page, as 'Text.HTML.Fast.parseFragment' does.
 parseFragment :: Context -> ByteString -> [Node]
 parseFragment = parseFragmentWith defaultParseOptions
 
 parseFragmentWith :: ParseOptions -> Context -> ByteString -> [Node]
-parseFragmentWith opts ctx = children . root . buildFragment (Built compact) (optScripting opts) ctx . preprocess
+parseFragmentWith opts ctx = children . root . buildFragment compactOutput (optScripting opts) ctx . preprocess

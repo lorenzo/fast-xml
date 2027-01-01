@@ -11,7 +11,7 @@ import Data.Char (toLower)
 import Data.Map.Strict qualified as M
 
 data Namespace = HTML | SVG | MathML
-    deriving (Eq, Show)
+    deriving (Eq, Enum, Show)
 
 -- | The name of an element, given in lower case.
 foreignName :: Namespace -> B.ByteString -> B.ByteString

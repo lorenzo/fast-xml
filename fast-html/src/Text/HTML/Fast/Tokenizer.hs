@@ -66,7 +66,7 @@ data Token
 How HTML reads what follows a start tag depends on what the tag does to the
 tree, which is not known here. This goes by the name of the tag alone
 ('modeAfter'), which is right for nearly all pages, but not where a browser
-ignores the tag, as it does a @style@ in a @select@, or where it is in @svg@
+ignores the tag, as it does a @style@ in a @frameset@, or where it is in @svg@
 or @math@: the content of a @title@, @style@ or @script@ there is taken for
 that of the HTML element, and a CDATA section for a comment. @noscript@ is
 read as if scripting is off.

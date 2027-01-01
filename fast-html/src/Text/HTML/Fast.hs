@@ -48,7 +48,7 @@ module Text.HTML.Fast (
 import Data.ByteString (ByteString)
 
 import Text.HTML.Fast.Internal.Options
-import Text.HTML.Fast.Internal.Tree (freeze)
+import Text.HTML.Fast.Internal.Output (ordinaryOutput)
 import Text.HTML.Fast.Internal.TreeBuilder
 import Text.HTML.Fast.Tokenizer (preprocess)
 import Text.XML.Fast.Query
@@ -61,16 +61,14 @@ parse :: ByteString -> Document
 parse = parseWith defaultParseOptions
 
 parseWith :: ParseOptions -> ByteString -> Document
-parseWith opts = buildDocument asDocument (optScripting opts) . preprocess
-  where
-    asDocument = Built \t root before after -> (\e -> Document before e after) <$> freeze t root
+parseWith opts = buildDocument ordinaryOutput (optScripting opts) . preprocess
 
 {- | Parse HTML that is not a whole page, like @innerHTML@ of this element does.
 
 > parseFragment (InHtml "div") "<p>One<p>Two"
 
-Where the fragment goes makes a difference: a @\<td>@ is ignored, unless it is
-for a @tr@. If in doubt, take @InHtml "body"@.
+Where the fragment goes makes a difference: a @\<td>@ is ignored in a @div@,
+but becomes a cell in a @tr@. If in doubt, take @InHtml "body"@.
 
 Nothing else is known of the page that it goes in: this takes it not to be in
 quirks mode, and the element not to be in a @form@. A byte order mark at the
@@ -80,9 +78,7 @@ parseFragment :: Context -> ByteString -> [Node]
 parseFragment = parseFragmentWith defaultParseOptions
 
 parseFragmentWith :: ParseOptions -> Context -> ByteString -> [Node]
-parseFragmentWith opts ctx = elementChildren . buildFragment asElement (optScripting opts) ctx . preprocess
-  where
-    asElement = Built \t root _ _ -> freeze t root
+parseFragmentWith opts ctx = elementChildren . docRoot . buildFragment ordinaryOutput (optScripting opts) ctx . preprocess
 
 {- $tree
 #tree#
