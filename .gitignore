@@ -3,3 +3,4 @@ dist-newstyle/
 *.o
 /test/xmlts/
 dist-check/
+/fast-html/test/html5lib-tests/

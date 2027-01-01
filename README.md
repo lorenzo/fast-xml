@@ -328,7 +328,8 @@ toHtml input = XHTML.renderHtml <$> X.parseWith XHTML.xhtmlParseOptions input
   and `<div/>`, which browsers take for start tags that are never closed. `renderHtml` writes
   end tags where HTML needs them, and leaves scripts and styles unescaped.
 * The output is UTF-8 but does not say so: send a `charset`, or have a `<meta charset="utf-8"/>`.
-* The input must be well-formed. This is not an HTML parser, and not a sanitiser.
+* The input must be well-formed, and this is not a sanitiser. For HTML as it is on the web,
+  there is a tokenizer in the package [`fast-html`](fast-html/), in this repository.
 
 ## What is checked
 
