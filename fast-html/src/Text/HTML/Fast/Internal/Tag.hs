@@ -30,7 +30,7 @@ import Data.Primitive.SmallArray
 import Data.Word (Word64)
 
 {- | What an element is to the tree builder: an HTML element with this name, or
-one of the last five.
+one of the last six.
 -}
 data Tag
     = A | Address | Applet | Area | Article | Aside | B | Base | Basefont | Bgsound | Big
@@ -53,6 +53,8 @@ data Tag
       AnnotationXml
     | -- | any other element of SVG or MathML
       Foreign
+    | -- | a part of a table that is not in one, see 'optStrayCells'
+      Stray
     deriving (Eq, Ord, Enum, Bounded, Show)
 
 {- | The name of an element as a number. Those of a 'Tag' have its number, and
@@ -95,6 +97,8 @@ names =
                 "abbr acronym audio bdi bdo canvas cite circle data datalist defs del dfn g ins kbd label \
                 \legend line malignmark map mark meter mglyph output path picture polygon polyline progress q rect samp slot \
                 \stop text time tspan use video"
+            -- no tag can have these: see 'strayKey' in "Text.HTML.Fast.Internal.TreeBuilder"
+            ++ ["0cell", "0row", "0group"]
 {-# NOINLINE names #-}
 
 {- | The number of a name that all pages have in common, in lower case, or

@@ -9,6 +9,7 @@ module Text.HTML.Fast.Internal.Formatting (
     lastWith,
     isListed,
     delete,
+    deleteAfter,
     replace,
     insertAfter,
     closedOnes,
@@ -92,6 +93,10 @@ delete e = relist [e] [] . change e (const []) \x f -> f{counts = M.update (fewe
     fewer x sames =
         let sames' = M.update (\n -> if n > 1 then Just (n - 1) else Nothing) (activeAttributes x) sames
          in if M.null sames' then Nothing else Just sames'
+
+-- | Delete the last ones, as long as they were made after this element.
+deleteAfter :: El -> Formatting -> Formatting
+deleteAfter (El i) f = L.foldl' (flip delete) f (takeWhile (\(El j) -> j > i) (map activeEl (entries f)))
 
 -- | Put a copy of an element, which is in the list, in its place.
 replace :: El -> El -> Formatting -> Formatting

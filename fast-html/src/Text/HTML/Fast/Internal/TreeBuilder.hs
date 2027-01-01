@@ -613,7 +613,9 @@ startInBody s
     | among (tags [Rp, Rt]) = inRuby (except Rtc)
     | is Math = reconstruct >> insertForeign MathML s
     | is Svg = reconstruct >> insertForeign SVG s
-    | among (tags [Caption, Col, Colgroup, Frame, Head, Tbody, Td, Tfoot, Th, Thead, Tr]) = pure ()
+    | among (tags [Caption, Col, Colgroup, Frame, Head, Tbody, Td, Tfoot, Th, Thead, Tr]) = do
+        keep <- asks (optStrayCells . options)
+        when keep (for_ (strayPart (tag s)) (startStray s))
     | otherwise = ordinary
   where
     is = (== tag s)
@@ -699,9 +701,53 @@ endInBody t n
             close endImplied [t]
             modify formatting clearToMarker
     | t == Br = startInBody =<< bare Br
+    | t `member` tableParts = unlessM (maybe (pure False) closeStray (strayPart t)) (anyOtherEndTag n)
     | otherwise = anyOtherEndTag n
   where
     close ends ts = generateImpliedEndTags ends >> popThrough ts
+
+-- | For 'optStrayCells': the parts of a table, each of which can be in the next.
+data StrayPart = Cell | Row | RowGroup
+    deriving (Eq, Enum)
+
+strayPart :: Tag -> Maybe StrayPart
+strayPart t
+    | t `elem` [Td, Th] = Just Cell
+    | t `elem` [Tr, Caption] = Just Row
+    | t `elem` sections = Just RowGroup
+    | otherwise = Nothing
+
+-- | One of its own, as the rules for tables look for a @td@ by its key, and must not find this.
+strayKey :: StrayPart -> Key
+strayKey = htmlKey . knownAtom . \case
+    Cell -> "0cell"
+    Row -> "0row"
+    RowGroup -> "0group"
+
+startStray :: StartTag -> StrayPart -> Build s ()
+startStray s part = do
+    _ <- closeStray part
+    closeP
+    let e = element s
+    inTree \t -> setKind t e HTML Stray (atomOf (tag s))
+    insertVoid e
+    pushOpen (Open e (strayKey part))
+
+-- | Close this part and those that can be in it, and tell whether any was open.
+closeStray :: StrayPart -> Build s Bool
+closeStray = fmap or . traverse closeOne . enumFromTo Cell
+
+closeOne :: StrayPart -> Build s Bool
+closeOne part = do
+    at <- onStack (`lastOpen` strayKey part)
+    start <- onStack (`bound` Scope)
+    let open = at > max 0 start
+    when open do
+        e <- openEl <$> onStack (`openAt` at)
+        popFrom at
+        -- what is bold in one cell is not in the next
+        modify formatting (deleteAfter e)
+    pure open
 
 anyOtherEndTag :: Atom -> Build s ()
 anyOtherEndTag n = do

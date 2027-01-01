@@ -110,11 +110,51 @@ optionTests =
             , testProperty "nor does the size of the page, for this soup" \(TagSoup s) ->
                 let s' = s <> B.replicate 2000 0x20 in parseWith (limited (B.length s')) s' === parse s'
             , testProperty "no text is lost" \(TagSoup s) (NonNegative n) ->
-                let letters = B.sort . B.filter (> 0x20) . textContent . docRoot
-                    d = parseWith (limited n) s
+                let d = parseWith (limited n) s
                  in counterexample (show d) (letters d === letters (parse s) .&&. properNode (NodeElement (docRoot d)))
             , sameCompact (limited 3)
             ]
+        , testGroup "optStrayCells" $
+            [ testCase (show page) (written (stray{optOmitImplied = True}) page @?= "<html>" <> body <> "</html>")
+            | (page, body) <-
+                [ ("<tr><td>Sum</td><td>10</td></tr>", "<tr><td>Sum</td><td>10</td></tr>")
+                , ("<div><td>Sum</td><td>10</td></div>", "<div><td>Sum</td><td>10</td></div>")
+                , ("<td>cell A<td>cell B", "<td>cell A</td><td>cell B</td>")
+                , ("<tr><td>1<td>2<tr><td>3", "<tr><td>1</td><td>2</td></tr><tr><td>3</td></tr>")
+                , ("<thead><tr><th>h<tbody><tr><td>1</table>x", "<thead><tr><th>h</th></tr></thead><tbody><tr><td>1x</td></tr></tbody>")
+                , ("<tr><td>1</tr>x<td>2</tr>y", "<tr><td>1</td></tr>x<td>2</td>y")
+                , ("<caption>c<tr><td>1", "<caption>c</caption><tr><td>1</td></tr>")
+                , ("<td>a</th>b", "<td>a</td>b")
+                , ("<p>a<td>b<p>c<td>d", "<p>a</p><td>b<p>c</p></td><td>d</td>")
+                , ("<td><b>a<td>b", "<td><b>a</b></td><td>b</td>")
+                , ("<b>x<td>a</b>b", "<b>x</b><td><b>a</b>b</td>")
+                , ("<td><p><b>a</p><td>b", "<td><p><b>a</b></p></td><td>b</td>")
+                , ("<ul><li><td>a</td><li>b</ul>", "<ul><li><td>a</td></li><li>b</li></ul>")
+                , ("<div><td>a<td>b</div>c", "<div><td>a</td><td>b</td></div>c")
+                , ("<td>a<table><tr><td>1<td>2</table>b<td>c", "<td>a<table><tr><td>1</td><td>2</td></tr></table>b</td><td>c</td>")
+                , ("<td>a<table>x<tr><td>1</td></tr></td></table>b", "<td>ax<table><tr><td>1</td></tr></table>b</td>")
+                , ("<td>a<template><td>1</template>b<td>c", "<td>a<template><td>1</td></template>b</td><td>c</td>")
+                , ("<td>a<select><option>1</select>b<td>c", "<td>a<select><option>1</option></select>b</td><td>c</td>")
+                , ("<td>a<svg><td></th>b", "<td>a<svg><td/></svg></td>b")
+                , ("<col><colgroup>x", "x")
+                , ("x</td></tr>y", "xy")
+                ]
+            ]
+                ++ [ testCase "ignored by default" $
+                        written defaultParseOptions "<tr><td>Sum</td><td>10</td></tr>" @?= "<html><head></head><body>Sum10</body></html>"
+                   , testCase "with an end in the start tag" $
+                        written (xhtml{optStrayCells = True, optOmitImplied = True}) "<tr><td/><td>x</td></tr>y" @?= "<html><tr><td></td><td>x</td></tr>y</html>"
+                   , testCase "fragments" do
+                        map render (parseFragmentWith stray (InHtml "div") "<td>1<td>2") @?= ["<td>1</td>", "<td>2</td>"]
+                        map render (parseFragmentWith stray (InHtml "tr") "<td>1<td>2") @?= ["<td>1</td>", "<td>2</td>"]
+                   , testProperty "no change without such tags outside of a table" \(TagSoup s) ->
+                        let d = parseWith stray s in counterexample (show d) (not ("template" `B.isInfixOf` BC.map toLower s) && all ((`notElem` parts) . elementName) (outsideTables (docRoot d)) ==> d === parse s)
+                   , testProperty "a proper tree" \(TagSoup s) -> let d = parseWith stray s in counterexample (show d) (properNode (NodeElement (docRoot d)))
+                   , testProperty "no text is lost" \(TagSoup s) ->
+                        -- SVG and MathML read scripts and comments in another way, and end sooner here
+                        not (any (`B.isInfixOf` BC.map toLower s) ["svg", "math"]) ==> letters (parseWith stray s) === letters (parse s)
+                   , sameCompact stray
+                   ]
         , testGroup
             "offsets"
             [ testCase "where the tags are" $
@@ -142,10 +182,14 @@ optionTests =
         , testGroup
             "a megabyte of one thing is no trouble"
             [ testCase (show x) (() <$ evaluate (C.parseWith both (oneMegabyteOf x)))
-            | x <- stress ++ ["<a/>", "<b/>", "<p/>", "<div/>x", "<title/>", "<table/>", "<tr/>", "<table><tr/>", "<form/>", "<![CDATA[x]]>"]
+            | x <- stress ++ ["<a/>", "<b/>", "<p/>", "<div/>x", "<title/>", "<table/>", "<tr/>", "<table><tr/>", "<form/>", "<td>", "<tr><td>", "<td><b>", "<b><td>", "<td><div>", "<td/>", "<![CDATA[x]]>"]
             ]
         ]
   where
+    letters = B.sort . B.filter (> 0x20) . textContent . docRoot
+    stray = defaultParseOptions{optStrayCells = True}
+    parts = ["td", "th", "tr", "tbody", "thead", "tfoot", "caption"]
+    outsideTables (Element n _ kids) = if n == "table" then [] else concat [e : outsideTables e | NodeElement e <- kids]
     limited n = defaultParseOptions{optMaxCopied = Just n}
     offsets opts s = let (d, at) = C.parseWithOffsets opts s in [(C.name n, C.tagOffset at n) | n <- C.root d : C.descendants (C.root d)]
     numbered n f = B.concat [f (BC.pack (show i)) | i <- [1 .. n :: Int]]
@@ -153,7 +197,7 @@ optionTests =
     manyAttributes = "<p><b" <> numbered 3000 (\i -> " a" <> i) <> ">" <> B.concat (replicate 6000 "<p>x")
     misnested = "<b" <> numbered 3000 (\i -> " a" <> i) <> ">" <> B.concat (replicate 6000 "<p></b>")
     weight e = sum [1 + length as | Element _ as _ <- descendants e]
-    both = xhtml{optOmitImplied = True, optScripting = True}
+    both = xhtml{optOmitImplied = True, optScripting = True, optStrayCells = True}
     written opts = renderHtmlElement . docRoot . parseWith opts
     render = \case NodeElement e -> renderHtmlElement e; n -> BC.pack (show n)
 

@@ -33,6 +33,14 @@ data ParseOptions = ParseOptions
     All else is as in HTML. For XHTML that is well-formed, there is
     "Text.XML.Fast.XHTML".
     -}
+    , optStrayCells :: !Bool
+    {- ^ Whether to keep @td@, @th@, @tr@, @tbody@, @thead@, @tfoot@ and @caption@
+    where there is no table, as in a piece that was copied from one. HTML
+    ignores these tags there, so that the texts of the cells run together.
+    With this they are elements where they stand. As in a table, each ends
+    one of its kind before it, and nothing is added around them. Tables are
+    read as ever.
+    -}
     , optMaxCopied :: !(Maybe Int)
     {- ^ How many copies of elements and attributes to make, about, for pages
     that you do not trust. Formatting elements that were not closed are
@@ -53,6 +61,7 @@ defaultParseOptions =
         { optScripting = False
         , optOmitImplied = False
         , optXhtml = False
+        , optStrayCells = False
         , optMaxCopied = Nothing
         }
 
