@@ -28,6 +28,7 @@ import Incremental (incrementalTests)
 import Patterns (patternTests)
 import Review (reviewTests)
 import Streaming (streamingTests)
+import XHTML (xhtmlTests)
 
 main :: IO ()
 main = do
@@ -46,6 +47,7 @@ main = do
             , attributes
             , entities
             , extraEntityTests
+            , xhtmlTests
             , dtd
             , errors
             , encodings

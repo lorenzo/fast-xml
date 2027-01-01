@@ -248,7 +248,8 @@ data ParseOptions = ParseOptions
     , optExtraEntities :: M.Map ByteString EntityText
     {- ^ Replacement text for general entities that the document uses but
     does not declare, by name: for example the HTML entities (@nbsp@,
-    @eacute@, ...) for documents that use them without a DTD. The text is
+    @eacute@, ...), which 'Text.XML.Fast.XHTML.htmlEntities' has, for
+    documents that use them without a DTD. The text is
     inserted as character data, as it is: it is not parsed for markup or
     references (in attribute values, its tabs and line ends become spaces,
     as for declared entities). Entities the document declares, and the

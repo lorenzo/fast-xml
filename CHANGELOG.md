@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+* New module `Text.XML.Fast.XHTML`. `xhtmlParseOptions` parses documents
+  that use the named entities of HTML, such as `&nbsp;`, and `htmlEntities`
+  is the table of them. `renderHtml` writes a document as HTML to serve as
+  `text/html`, where browsers misread `<script/>` and `<div/>`.
+
 ## 0.3.0.0
 
 * Breaking: the texts in `optExtraEntities` have the type `EntityText`,

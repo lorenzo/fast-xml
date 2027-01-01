@@ -39,6 +39,7 @@ main = do
 | one record at a time | [`foldElements`, `forEachElement`](#one-record-at-a-time) |
 | a huge file on disk | [`mapFile`](#huge-files) with SAX or `forEachElement` |
 | a stream (pipe, socket, decompressor) | [`Text.XML.Fast.Stream`](#streams), or the [conduit/streamly adapters](#conduit-and-streamly) |
+| XHTML in, or HTML out | [`Text.XML.Fast.XHTML`](#xhtml) |
 
 The examples assume `OverloadedStrings`, and `import qualified Data.ByteString as B`.
 
@@ -308,6 +309,27 @@ rootNamespace :: Document -> Either String (Maybe B.ByteString)
 rootNamespace doc = qnNamespace . neName <$> resolve doc
 ```
 
+## XHTML
+
+`Text.XML.Fast.XHTML` has the named entities of HTML, and writes a document as HTML.
+
+```haskell
+import qualified Text.XML.Fast as X
+import qualified Text.XML.Fast.XHTML as XHTML
+
+toHtml :: B.ByteString -> Either X.XmlError B.ByteString
+toHtml input = XHTML.renderHtml <$> X.parseWith XHTML.xhtmlParseOptions input
+```
+
+* **Parse with `xhtmlParseOptions`**, which every `...With` function takes. With the default
+  options, `&nbsp;` is an error, or, under an XHTML 1 doctype, silently dropped: the doctype
+  refers to an external DTD, which is never read.
+* **Serve `renderHtml`, not `render`, as `text/html`.** `render` writes `<script src="a.js"/>`
+  and `<div/>`, which browsers take for start tags that are never closed. `renderHtml` writes
+  end tags where HTML needs them, and leaves scripts and styles unescaped.
+* The output is UTF-8 but does not say so: send a `charset`, or have a `<meta charset="utf-8"/>`.
+* The input must be well-formed. This is not an HTML parser, and not a sanitiser.
+
 ## What is checked
 
 * **Well-formedness:** UTF-8, legal characters, XML 1.0 5th-edition names, tag matching,
@@ -321,8 +343,9 @@ rootNamespace doc = qnNamespace . neName <$> resolve doc
   allows. An undeclared entity is an error unless §4.1 says otherwise, and is then skipped,
   as expat does. XML 1.1 is not supported.
 * **Undeclared entities from a table:** for documents that use entities without declaring
-  them, such as HTML's `&nbsp;`, give their text in `optExtraEntities`:
-  `parseWith defaultParseOptions{optExtraEntities = M.fromList [("nbsp", entityText "\xA0")]}`.
+  them, give their text in `optExtraEntities`:
+  `parseWith defaultParseOptions{optExtraEntities = M.fromList [("co", entityText "ACME")]}`.
+  For HTML's, such as `&nbsp;`, use [`xhtmlParseOptions`](#xhtml).
 
 ## Safety limits
 
@@ -385,6 +408,7 @@ DOM that is one flat array the garbage collector need not trace.
 | `Text.XML.Fast.File` | `mapFile`: a file mapped into memory, for huge documents |
 | `Text.XML.Fast.Stream` | incremental parsing of chunked input: `Event`, `newParser`, `newSelectingParser`, `feed`, `endOfInput`, `foldLazy`, `foldHandle`, `foldChunks` |
 | `Text.XML.Fast.Namespace` | `QName`, `resolve`, `resolveWith`, `resolveElement` |
+| `Text.XML.Fast.XHTML` | `xhtmlParseOptions`, `htmlEntities`, `renderHtml`, `renderHtmlElement` |
 | `Text.XML.Fast.Conduit` | (package `fast-xml-conduit`) `events`, `elements` |
 | `Text.XML.Fast.Streamly` | (package `fast-xml-streamly`) `events`, `elements` |
 

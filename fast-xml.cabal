@@ -26,6 +26,9 @@ description:
 
   * "Text.XML.Fast.Namespace": namespace resolution.
 
+  * "Text.XML.Fast.XHTML": XHTML with the named entities of HTML, and
+    rendering as HTML.
+
   Safe by default: no external entities, and capped entity expansion.
   Accepts UTF-8, UTF-16, US-ASCII and ISO-8859-1.
 
@@ -91,6 +94,7 @@ library
     Text.XML.Fast.Compact
     Text.XML.Fast.File
     Text.XML.Fast.Stream
+    Text.XML.Fast.XHTML
   other-modules:
     Text.XML.Fast.Internal.Tables
     Text.XML.Fast.Internal.Prim
@@ -102,6 +106,7 @@ library
     Text.XML.Fast.Internal.SAX
     Text.XML.Fast.Internal.Encoding
     Text.XML.Fast.Internal.EntityText
+    Text.XML.Fast.Internal.HtmlEntities
     Text.XML.Fast.Internal.Text
     Text.XML.Fast.Internal.RawText
   build-depends:
@@ -124,7 +129,7 @@ test-suite fast-xml-test
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    Conformance, ExtraEntities, Fuzz, Incremental, Patterns, Review, Streaming
+  other-modules:    Conformance, ExtraEntities, Fuzz, Incremental, Patterns, Review, Streaming, XHTML
   ghc-options:      -Wno-incomplete-uni-patterns -Wno-incomplete-patterns
   -- WASI has no threaded runtime
   if !arch(wasm32)
