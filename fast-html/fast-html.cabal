@@ -45,12 +45,12 @@ library
   exposed-modules:
     Text.HTML.Fast
     Text.HTML.Fast.Compact
+    Text.HTML.Fast.Foreign
     Text.HTML.Fast.Tokenizer
   other-modules:
     Text.HTML.Fast.Internal.Build
     Text.HTML.Fast.Internal.CharRef
     Text.HTML.Fast.Internal.Chars
-    Text.HTML.Fast.Internal.Foreign
     Text.HTML.Fast.Internal.Formatting
     Text.HTML.Fast.Internal.Lexer
     Text.HTML.Fast.Internal.Options
@@ -78,7 +78,7 @@ test-suite fast-html-test
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    Html5lib, Properties, TreeConstruction, TreeProperties
+  other-modules:    Foreign, Html5lib, Options, Properties, TreeConstruction, TreeProperties
   ghc-options:      -threaded
   build-depends:
       base < 5

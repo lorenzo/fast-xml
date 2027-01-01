@@ -1,5 +1,5 @@
 -- | What holds for the tree of any input, and trees that are written and read back.
-module TreeProperties (treePropertyTests) where
+module TreeProperties (treePropertyTests, TagSoup (..), Page (..), contexts, properNode, textApart, stress) where
 
 import Control.DeepSeq (force)
 import Control.Exception (evaluate)
@@ -43,7 +43,7 @@ treePropertyTests :: TestTree
 treePropertyTests =
     adjustOption (max (QuickCheckTests 10_000)) . testGroup "trees of any input" $
         [ testProperty "pages have a proper tree" \(TagSoup s) ->
-            forAll arbitrary \scripts -> proper (parseWith (ParseOptions scripts) s)
+            forAll arbitrary \scripts -> proper (parseWith (defaultParseOptions{optScripting = scripts}) s)
         , testProperty "pages have a proper tree, from pieces of tags" \(Soup s) -> proper (parse s)
         , testProperty "fragments have proper content" \(TagSoup s) ->
             forAll (elements contexts) \c -> let ns = parseFragment c s in counterexample (show ns) (all properNode ns && textApart ns)

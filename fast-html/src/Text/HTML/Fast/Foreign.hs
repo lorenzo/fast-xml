@@ -1,5 +1,33 @@
--- | The names in SVG and MathML that are not in lower case.
-module Text.HTML.Fast.Internal.Foreign (
+{- | The names in SVG and MathML that are not in lower case, such as
+@linearGradient@ and @viewBox@.
+
+HTML ignores the case of names. The trees of "Text.HTML.Fast" have these names
+as they should be, but the tokens of "Text.HTML.Fast.Tokenizer" have all names
+in lower case, since a token does not tell where it is. Before such tokens are
+written as a page again, or as SVG, this puts the names right:
+
+@
+foreignNames :: [Token] -> [Token]
+foreignNames = go []
+  where
+    -- with the @svg@ and @math@ elements that are open, the innermost first
+    go open (t : ts) = case t of
+        StartTag n as closed
+            | Just ns \<- lookup n roots -> rename ns n as closed : go (if closed then open else ns : open) ts
+            | ns : _ \<- open -> rename ns n as closed : go open ts
+        EndTag n
+            | Just ns \<- lookup n roots -> t : go (drop 1 (dropWhile (\/= ns) open)) ts
+            | ns : _ \<- open -> EndTag (foreignName ns n) : go open ts
+        _ -> t : go open ts
+    go _ [] = []
+    roots = [("svg", SVG), ("math", MathML)]
+    rename ns n as = StartTag (foreignName ns n) [Attribute (foreignAttribute ns a) v | Attribute a v \<- as]
+@
+
+That also goes over the HTML in a @foreignObject@, which does no harm: HTML has
+no names that differ from these only by case.
+-}
+module Text.HTML.Fast.Foreign (
     Namespace (..),
     foreignName,
     foreignAttribute,
@@ -10,10 +38,12 @@ import Data.ByteString.Char8 qualified as BC
 import Data.Char (toLower)
 import Data.Map.Strict qualified as M
 
+-- | The vocabulary that an element is of.
 data Namespace = HTML | SVG | MathML
     deriving (Eq, Enum, Show)
 
--- | The name of an element, given in lower case.
+-- | The name of an element, given in lower case. Names that are not in the
+-- tables of the HTML standard stay as they are.
 foreignName :: Namespace -> B.ByteString -> B.ByteString
 foreignName ns n = case ns of
     SVG -> M.findWithDefault n n svgElements
