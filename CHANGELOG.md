@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+* What `fast-html` uses of `Text.XML.Fast.Internal.Compact` and
+  `Text.XML.Fast.Internal.Prim` changes only in major releases from now on. The
+  modules say what that is.
+
 ## 0.3.1.0
 
 * New module `Text.XML.Fast.XHTML`. `xhtmlParseOptions` parses documents
