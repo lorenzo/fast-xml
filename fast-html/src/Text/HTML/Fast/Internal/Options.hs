@@ -33,12 +33,28 @@ data ParseOptions = ParseOptions
     All else is as in HTML. For XHTML that is well-formed, there is
     "Text.XML.Fast.XHTML".
     -}
+    , optMaxCopied :: !(Maybe Int)
+    {- ^ How many copies of elements and attributes to make, about, for pages
+    that you do not trust. Formatting elements that were not closed are
+    repeated in each paragraph that follows, so a small page can have a huge
+    tree. After this many, they are not repeated any more, and an end tag in
+    the wrong place closes all that is in its element. No text is lost.
+
+    A page that is not made for it needs few copies for its size, so the
+    size of the page in bytes is a good limit.
+    -}
     }
     deriving (Eq, Show)
 
 -- | All of them off: what the standard says for a browser without scripting.
 defaultParseOptions :: ParseOptions
-defaultParseOptions = ParseOptions{optScripting = False, optOmitImplied = False, optXhtml = False}
+defaultParseOptions =
+    ParseOptions
+        { optScripting = False
+        , optOmitImplied = False
+        , optXhtml = False
+        , optMaxCopied = Nothing
+        }
 
 -- | The name of the element that a fragment is for.
 data Context

@@ -5,11 +5,15 @@
 * New module `Text.HTML.Fast.Foreign`: the names of elements and attributes in
   SVG and MathML that are not in lower case, for programs that write tokens out
   again.
-* New options, both off by default:
+* New options, all off by default:
   * `optXhtml` reads `<title/>` and `<a id="x"/>` as elements without content, and
     CDATA sections as text, as XHTML has them.
   * `optOmitImplied` leaves out the `head`, `body`, `colgroup`, `tbody` and `tr`
     that HTML adds where the page has no tag for them.
+  * `optMaxCopied` limits how often formatting elements are repeated, for pages
+    that are made to have a huge tree.
+* `Text.HTML.Fast.Compact.parseWithOffsets` also gives where the tag of each
+  element is in the page.
 * Breaking: `ParseOptions` has more fields. Write
   `defaultParseOptions{optScripting = True}` for `ParseOptions True`.
 

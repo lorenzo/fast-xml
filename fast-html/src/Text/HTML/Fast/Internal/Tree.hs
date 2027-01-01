@@ -24,6 +24,9 @@ module Text.HTML.Fast.Internal.Tree (
     addAttribute,
     dropRepeats,
     copyElement,
+    countOf,
+    startsAt,
+    startsWith,
     addLater,
     settle,
     elTag,
@@ -80,7 +83,7 @@ import Data.Traversable (for)
 import Foreign.Storable (sizeOf)
 
 import Text.HTML.Fast.Foreign (Namespace (..))
-import Text.HTML.Fast.Internal.Lexer (Raw, rawName)
+import Text.HTML.Fast.Internal.Lexer (Raw (..), rawName)
 import Text.HTML.Fast.Internal.Tag
 import Text.XML.Fast.Internal.Compact
 import Text.XML.Fast.Types (Attribute (..), Instruction (..), Misc (..))
@@ -92,6 +95,8 @@ data Tree s = Tree
     -- ^ one number: how long the array of the compact DOM gets at most
     , later :: !(MutVar s (IM.IntMap Later))
     -- ^ by element
+    , starts :: !(Maybe (MutVar s (IM.IntMap Int)))
+    -- ^ by element, where its tag is in the input, if that is asked for
     }
 
 -- | The names that only this page has, with numbers from 'knownAtoms' on.
@@ -108,11 +113,11 @@ data Later = Later
     -- ^ of these, and of those of the start tag
     }
 
-newTree :: B.ByteString -> ST s (Tree s)
-newTree s = do
+newTree :: Bool -> B.ByteString -> ST s (Tree s)
+newTree wantsStarts s = do
     size <- newPrimArray 1
     writePrimArray size 0 0
-    Tree <$> newBuilder s <*> newMutVar (Names M.empty IM.empty) <*> pure size <*> newMutVar IM.empty
+    Tree <$> newBuilder s <*> newMutVar (Names M.empty IM.empty) <*> pure size <*> newMutVar IM.empty <*> (if wantsStarts then Just <$> newMutVar IM.empty else pure Nothing)
 
 --------------------------------------------------------------------------------
 -- Records
@@ -256,6 +261,15 @@ newElement t a@(Atom name) = do
     writePrimArray arr (i + countSlot) 0
     pure (El i)
 
+-- | Note, if asked for, that the name in the tag of this element is here.
+startsAt :: Tree s -> El -> Raw -> ST s ()
+startsAt t (El i) (Raw _ name) = for_ (starts t) \ref -> modifyMutVar' ref (IM.insert i (inputOffset (buffers t) name - 1))
+
+-- | If the first has no tag so far, it is that of the second.
+startsWith :: Tree s -> El -> El -> ST s ()
+startsWith t (El i) (El from) = for_ (starts t) \ref ->
+    modifyMutVar' ref \m -> maybe m (\start -> IM.insertWith (\_ old -> old) i start m) (IM.lookup from m)
+
 -- | Add one to the element that was made last.
 addAttribute :: Tree s -> El -> B.ByteString -> B.ByteString -> ST s ()
 addAttribute t e n v = do
@@ -305,9 +319,14 @@ copyElement :: Tree s -> El -> ST s El
 copyElement t e = do
     new <- newElement t noAtom
     for_ [nameSlot, kindSlot, attributesSlot, countSlot] \k -> readSlot t e k >>= writeSlot t new k
+    startsWith t new e
     count <- readSlot t e countSlot
     willTake t (4 * count)
     pure new
+
+-- | The number of its attributes.
+countOf :: Tree s -> El -> ST s Int
+countOf t e = readSlot t e countSlot
 
 -- | Add the attributes of a later tag for an element that it does not have. They come in at the end.
 addLater :: Tree s -> [Attribute] -> El -> ST s ()

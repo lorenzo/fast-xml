@@ -4,6 +4,8 @@ module Options (optionTests) where
 import Control.Exception (evaluate)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
+import Data.Char (toLower)
+import Data.Foldable (for_)
 import Data.List (sort)
 import Test.Tasty
 import Test.Tasty.HUnit
@@ -11,6 +13,7 @@ import Test.Tasty.QuickCheck
 
 import Text.HTML.Fast
 import Text.HTML.Fast.Compact qualified as C
+import Text.HTML.Fast.Tokenizer (preprocess)
 import Text.XML.Fast.Render (renderElement)
 import Text.XML.Fast.XHTML (renderHtmlElement)
 import Properties (oneMegabyteOf)
@@ -89,6 +92,52 @@ optionTests =
                         forAll (elements contexts) \c -> let ns = parseFragmentWith both c (selfClose s) in counterexample (show ns) (all properNode ns && textApart ns)
                    , sameCompact xhtml
                    ]
+        , testGroup
+            "optMaxCopied"
+            [ testCase "none" do
+                written (limited 0) "<p><b>x<p>y" @?= "<html><head></head><body><p><b>x</b></p><p>y</p></body></html>"
+                written (limited 0) "<b>x<p>y</b>z" @?= "<html><head></head><body><b>x<p>y</p></b>z</body></html>"
+            , testCase "some" $
+                written (limited 1) "<p><b>x<p>y<p>z" @?= "<html><head></head><body><p><b>x</b></p><p><b>y</b></p><p>z</p></body></html>"
+            , testCase "attributes count" $
+                written (limited 2) "<p><b a b c>x<p>y<p>z" @?= written (limited 4) "<p><b a b c>x<p>y<p>z"
+            , testCase "a page made to be huge stays small" $
+                for_ [manyTags, manyAttributes, misnested] \page -> do
+                    let n = B.length page
+                        size = weight (docRoot (parseWith (limited n) page))
+                    assertBool (show (n, size)) (size <= 4 * n)
+            , testProperty "a high one changes nothing" \(TagSoup s) -> parseWith (limited maxBound) s === parse s
+            , testProperty "nor does the size of the page, for this soup" \(TagSoup s) ->
+                let s' = s <> B.replicate 2000 0x20 in parseWith (limited (B.length s')) s' === parse s'
+            , testProperty "no text is lost" \(TagSoup s) (NonNegative n) ->
+                let letters = B.sort . B.filter (> 0x20) . textContent . docRoot
+                    d = parseWith (limited n) s
+                 in counterexample (show d) (letters d === letters (parse s) .&&. properNode (NodeElement (docRoot d)))
+            , sameCompact (limited 3)
+            ]
+        , testGroup
+            "offsets"
+            [ testCase "where the tags are" $
+                offsets defaultParseOptions " <p>a<b>c<p>d<table><tr><td>e</table><image>"
+                    @?= [("html", Nothing), ("head", Nothing), ("body", Nothing), ("p", Just 1), ("b", Just 5), ("p", Just 9), ("b", Just 5), ("table", Just 13), ("tbody", Nothing), ("tr", Just 20), ("td", Just 24), ("img", Just 37)]
+            , testCase "of html, head and body" $
+                offsets defaultParseOptions "<!doctype html><html><head></head><body>" @?= [("html", Just 15), ("head", Just 21), ("body", Just 34)]
+            , testCase "of a body that comes late" $
+                offsets defaultParseOptions "x<body a><html b><body c>" @?= [("html", Just 9), ("head", Nothing), ("body", Just 1)]
+            , testCase "not of text" do
+                let (d, at) = C.parseWithOffsets defaultParseOptions "<p>x"
+                [C.tagOffset at n | p <- C.descendantsNamed "p" (C.root d), n <- C.children p] @?= [Nothing]
+            , testProperty "the tag is there" \(TagSoup s) ->
+                forAll (elements [defaultParseOptions, both, omitting, limited 3]) \opts ->
+                    let s' = selfClose s
+                        input = preprocess s'
+                        right (name, at) = case at of
+                            Just i -> BC.map toLower (B.take (B.length name + 1) (B.drop i input)) `elem` ["<" <> BC.map toLower name, "<ima" ]
+                            Nothing -> name `elem` ["html", "head", "body", "colgroup", "tbody", "tr", "p", "br"]
+                     in conjoin [counterexample (show x) (right x) | x <- offsets opts s']
+            , testProperty "the tree is the same" \(TagSoup s) ->
+                C.toDocument (fst (C.parseWithOffsets both s)) === parseWith both s
+            ]
         , sameCompact both
         , testGroup
             "a megabyte of one thing is no trouble"
@@ -97,6 +146,13 @@ optionTests =
             ]
         ]
   where
+    limited n = defaultParseOptions{optMaxCopied = Just n}
+    offsets opts s = let (d, at) = C.parseWithOffsets opts s in [(C.name n, C.tagOffset at n) | n <- C.root d : C.descendants (C.root d)]
+    numbered n f = B.concat [f (BC.pack (show i)) | i <- [1 .. n :: Int]]
+    manyTags = "<p>" <> numbered 600 (\i -> "<b id=" <> i <> ">") <> B.concat (replicate 6000 "<p>x")
+    manyAttributes = "<p><b" <> numbered 3000 (\i -> " a" <> i) <> ">" <> B.concat (replicate 6000 "<p>x")
+    misnested = "<b" <> numbered 3000 (\i -> " a" <> i) <> ">" <> B.concat (replicate 6000 "<p></b>")
+    weight e = sum [1 + length as | Element _ as _ <- descendants e]
     both = xhtml{optOmitImplied = True, optScripting = True}
     written opts = renderHtmlElement . docRoot . parseWith opts
     render = \case NodeElement e -> renderHtmlElement e; n -> BC.pack (show n)

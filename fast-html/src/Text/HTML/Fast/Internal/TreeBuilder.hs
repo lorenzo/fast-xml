@@ -16,7 +16,7 @@ import Control.Monad.ST (ST, runST)
 import Control.Monad.Trans.Reader (ReaderT (..), asks)
 import Data.ByteString qualified as B
 import Data.Foldable (for_)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Primitive.MutVar
 import Data.Primitive.PrimArray
 import Data.Traversable (for)
@@ -41,8 +41,8 @@ import Text.XML.Fast.Types (Attribute (..), Doctype (Doctype), ExternalID (..), 
 
 -- | The input is that of 'Text.HTML.Fast.Tokenizer.preprocess'.
 buildDocument :: Output a -> ParseOptions -> B.ByteString -> a
-buildDocument (Output result) opts s = runST do
-    t <- newTree s
+buildDocument (Output wantsStarts result) opts s = runST do
+    t <- newTree wantsStarts s
     env <- newEnv opts t none
     parseWith env s
     runReaderT omitImplied env
@@ -52,8 +52,8 @@ buildDocument (Output result) opts s = runST do
 
 -- | The content of this element. It comes in an @html@ element.
 buildFragment :: Output a -> ParseOptions -> Context -> B.ByteString -> a
-buildFragment (Output result) opts ctxName s = runST do
-    t <- newTree s
+buildFragment (Output wantsStarts result) opts ctxName s = runST do
+    t <- newTree wantsStarts s
     a <- atomFor t (Raw False n)
     ctx <- newElement t a
     let kind = if ns == HTML then tagOf a else foreignTag ns n []
@@ -83,8 +83,8 @@ newEnv opts t ctx = do
     root <- newElement t (atomOf Html)
     st <- newStack
     Stack.push t st (Open root (htmlKey (atomOf Html)))
-    fs <- newPrimArray 10
-    setPrimArray fs 0 10 0
+    fs <- newPrimArray 11
+    setPrimArray fs 0 11 0
     env <-
         Env opts (if optXhtml opts then ForeignMarkup else Markup) t st root ctx fs
             <$> newMutVar []
@@ -116,11 +116,13 @@ run :: Env s -> ParserST s () () ()
 run env = go
   where
     build act = liftST (runReaderT act env)
+    !noteStarts = isJust (starts (tree env))
     go = do
         mode <- build inputMode
         lexeme mode >>= \case
             StartOf n -> do
                 e <- build (inTree \t -> newElement t =<< atomFor t n)
+                when noteStarts (build (inTree \t -> startsAt t e n))
                 let add _ a v = let !a' = rawName a; !v' = rawValue v in build (inTree \t -> addAttribute t e a' v')
                 attributesWith add () >>= \case
                     Attributes _ closing -> do
@@ -243,11 +245,15 @@ reconstruct = do
     active <- getRef formatting
     old <- inTree (`closedOnes` active)
     unless (null old) do
-        new <- for old \e -> do
-            e' <- inTree (`copyElement` e)
-            insertElement e'
-            pure e'
-        modify formatting (reopened new)
+        may <- mayCopy
+        if may
+            then do
+                new <- for old \e -> do
+                    e' <- copyOf e
+                    insertElement e'
+                    pure e'
+                modify formatting (reopened new)
+            else for_ old (modify formatting . delete)
 
 -- | The adoption agency algorithm, for formatting elements that end where they should not.
 adoptionAgency :: Tag -> Build s ()
@@ -268,9 +274,10 @@ adoptionAgency subject = do
                     | at < 0 -> modify formatting (delete e)
                     | at < start -> pure ()
                     | otherwise -> do
+                        may <- mayCopy
                         above <- onStack (`openFrom` (at + 1))
                         breakM (fmap (`member` special) . tagAt . openEl) above >>= \case
-                            (between, block : deeper) -> do
+                            (between, block : deeper) | may -> do
                                 adopt e at (reverse between) block deeper
                                 go (count - 1)
                             _ -> do
@@ -295,7 +302,7 @@ adopt e at between block deeper = do
     p <- insertionPlaceIn ancestor
     inTree \t -> place t p outermost
     Open _ key <- onStack (`openAt` at)
-    new <- inTree (`copyElement` e)
+    new <- copyOf e
     inTree \t -> do
         moveKids t (openEl block) new
         place t (Place (openEl block) none) new
@@ -313,7 +320,7 @@ adopt e at between block deeper = do
             listed <- isListed x <$> getRef formatting
             if listed && i <= 3
                 then do
-                    new <- inTree (`copyElement` x)
+                    new <- copyOf x
                     modify formatting (replace x new)
                     inTree \t -> detach t inner >> place t (Place new none) inner
                     (kept, outermost, b) <- rewrap (i + 1) new (Just (fromMaybe new bookmark)) xs

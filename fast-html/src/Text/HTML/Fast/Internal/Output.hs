@@ -4,6 +4,8 @@
 module Text.HTML.Fast.Internal.Output (
     Output (..),
     compactOutput,
+    offsetsOutput,
+    Offsets (..),
     ordinaryOutput,
 ) where
 
@@ -11,6 +13,7 @@ import Control.Exception (AsyncException (HeapOverflow), throw)
 import Control.Monad (unless, when)
 import Control.Monad.ST (ST)
 import Data.ByteString qualified as B
+import Data.Foldable (for_)
 import Data.IntMap.Strict qualified as IM
 import Data.Map.Strict qualified as M
 import Data.Primitive.ByteArray
@@ -26,13 +29,21 @@ import Text.XML.Fast.Types
 {- | Makes the result from the root element, and from what is before and after
 it. The tree is of no use after that.
 -}
-newtype Output a = Output (forall s. Tree s -> El -> Prolog -> [Misc] -> ST s a)
+data Output a = Output
+    { needsStarts :: !Bool
+    -- ^ whether the tree has to have 'starts'
+    , makeOutput :: !(forall s. Tree s -> El -> Prolog -> [Misc] -> ST s a)
+    }
 
 compactOutput :: Output Compact.Document
-compactOutput = Output compact
+compactOutput = Output False \t root before after -> fst <$> compact t root before after
+
+-- | With where the tags of the elements are.
+offsetsOutput :: Output (Compact.Document, Offsets)
+offsetsOutput = Output True compact
 
 ordinaryOutput :: Output Document
-ordinaryOutput = Output \t root before after -> (\e -> Document before e after) <$> ordinary t root
+ordinaryOutput = Output False \t root before after -> (\e -> Document before e after) <$> ordinary t root
 
 --------------------------------------------------------------------------------
 -- Text
@@ -69,7 +80,13 @@ endsAt (Str a len) (Str b _)
 --------------------------------------------------------------------------------
 -- The compact DOM
 
-compact :: Tree s -> El -> Prolog -> [Misc] -> ST s Compact.Document
+{- | Where the start tags are, or -1 for elements without one. That of the
+element at index @i@ of the compact DOM is at @i / 5@: no two elements have the
+same, as each takes 5 numbers or more.
+-}
+newtype Offsets = Offsets (PrimArray Int)
+
+compact :: Tree s -> El -> Prolog -> [Misc] -> ST s (Compact.Document, Offsets)
 compact t (El root) before after = do
     settle t
     arr <- readMutVar (bNodes b)
@@ -103,12 +120,9 @@ compact t (El root) before after = do
             writePrimArray out (o + 3) count
             unless (count == 0) (copyMutablePrimArray out (attrIndex o 0) arr start (4 * count))
             let inside = attrIndex o count
-            if first < 0
-                then close o inside >> next i inside
-                else do
-                    -- it is not on the stack any more: keep where it went
-                    writePrimArray arr (i + positionSlot) o
-                    node first inside
+            -- it is not on the stack any more: keep where it went
+            writePrimArray arr (i + positionSlot) o
+            if first < 0 then close o inside >> next i inside else node first inside
         -- the element at @o@ goes up to here
         close o = writePrimArray out (o + 4)
         next i o
@@ -125,12 +139,26 @@ compact t (El root) before after = do
             sibling <- readPrimArray arr (i + nextSlot)
             kind <- if sibling < 0 then pure (-1) else readPrimArray arr sibling
             if kind == TagText then lastText sibling else pure i
-    shrinkMutablePrimArray out =<< node root 0
+    used <- node root 0
+    shrinkMutablePrimArray out used
     nodes <- unsafeFreezePrimArray out
     side <- frozenSide b
-    pure (Compact.Document (bInput b) side nodes before after M.empty)
+    offsets <- maybe (pure emptyPrimArray) (\ref -> readMutVar ref >>= offsetsOf arr used) (starts t)
+    pure (Compact.Document (bInput b) side nodes before after M.empty, Offsets offsets)
   where
     b = buffers t
+
+-- | Given how long the compact DOM is, and where the tags are.
+offsetsOf :: MutablePrimArray s Int -> Int -> IM.IntMap Int -> ST s (PrimArray Int)
+offsetsOf arr used begins = do
+    let n = used `quot` 5 + 1
+    offsets <- newPrimArray n
+    setPrimArray offsets 0 n (-1)
+    for_ (IM.toList begins) \(i, start) -> do
+        o <- readPrimArray arr (i + positionSlot)
+        -- not if it was ignored
+        unless (o < 0) (writePrimArray offsets (o `quot` 5) start)
+    unsafeFreezePrimArray offsets
 
 -- | Gives the names of elements, each of which it stores when it first comes up.
 namesOnce :: Tree s -> ST s (Atom -> ST s Str)

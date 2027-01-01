@@ -169,7 +169,34 @@ chapter = H.parseWith H.defaultParseOptions { H.optXhtml = True, H.optOmitImplie
   whole page into the title.
 * **`optOmitImplied`** leaves out the `head`, `body`, `colgroup`, `tbody` and `tr` that HTML adds
   where the page has no tag for them. So you can tell `<table><tr>` from `<table><tbody><tr>`.
+* **`optMaxCopied`** is for pages that you do not trust. HTML repeats formatting elements that were
+  not closed in each paragraph that follows, so a page of 30 KB can have a tree of millions of
+  elements. This limits how many are repeated; no text is lost. The size of the page is a good limit:
+  `H.defaultParseOptions { H.optMaxCopied = Just (B.length page) }`.
 * **`optScripting`** makes the content of a `noscript` one piece of text.
+
+## Where an element is in the page
+
+For messages to those who wrote the page, the compact tree can come with the offsets of the tags:
+
+```haskell
+import qualified Data.ByteString.Char8 as BC
+import qualified Text.HTML.Fast.Compact as C
+
+-- the lines with an image that has no description
+undescribed :: B.ByteString -> [Int]
+undescribed page =
+    [ 1 + BC.count '\n' (B.take offset page)
+    | image <- C.descendantsNamed "img" (C.root doc)
+    , C.attr "alt" image == Nothing
+    , Just offset <- [C.tagOffset offsets image]
+    ]
+  where
+    (doc, offsets) = C.parseWithOffsets C.defaultParseOptions page
+
+-- >>> undescribed "<p>One\n<p><img src=a>\n<img src=b alt=B>"
+-- [2]
+```
 
 ## Changing a page and writing it back
 
@@ -274,9 +301,9 @@ latin1Text = H.toText . H.textContent . H.docRoot . H.parse . TE.encodeUtf8 . TE
   as those with references, can share a buffer in the same way.
 * **The input is taken to be UTF-8.** What is not valid becomes U+FFFD. See
   [Text and encodings](#text-and-encodings).
-* **Limit the size of pages you do not trust.** The standard repeats formatting elements that were
-  not closed, so a page made for it gets a tree far larger than itself, 2 million elements from
-  31 KB, or takes seconds to parse.
+* **Set [`optMaxCopied`](#options) for pages you do not trust.** The standard repeats formatting
+  elements that were not closed, so a page made for it gets a tree far larger than itself, 2 million
+  elements from 31 KB, or takes seconds to parse.
 * **It is no sanitiser.** Scripts are in the tree like anything else.
 * `<?target data>` is a processing instruction, a recent addition to HTML. Older browsers
   read a comment there.
