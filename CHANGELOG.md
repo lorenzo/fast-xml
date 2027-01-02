@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.1.1
+
+The code of the library is unchanged.
 
 * What `fast-html` uses of `Text.XML.Fast.Internal.Compact` and
   `Text.XML.Fast.Internal.Prim` changes only in major releases from now on. The
