@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0.0
 
 * New module `Text.HTML.Fast.Foreign`: the names of elements and attributes in
   SVG and MathML that are not in lower case, for programs that write tokens out

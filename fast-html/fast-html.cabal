@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               fast-html
-version:            0.1.0.2
+version:            0.2.0.0
 synopsis:           A fast parser for HTML5, malformed or not
 description:
   The parser of the HTML standard, for strict 'ByteString' input. It makes
@@ -23,7 +23,8 @@ category:           HTML, Parsing
 build-type:         Simple
 extra-doc-files:    README.md
                     CHANGELOG.md
-tested-with:        GHC == 9.6.7, GHC == 9.12.4, GHC == 9.14.1
+extra-source-files: bench/costs.record
+tested-with:        GHC == 9.6.7, GHC == 9.8.4, GHC == 9.10.3, GHC == 9.12.4, GHC == 9.14.1
 
 source-repository head
   type:     git
